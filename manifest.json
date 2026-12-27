@@ -1,0 +1,29 @@
+{
+  "manifest_version": 3,
+  "name": "ladybird-vimium",
+  "version": "0.1.0",
+  "description": "Vimium-style keyboard navigation for Ladybird.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "ladybird-vimium@local"
+    }
+  },
+  "permissions": [
+    "tabs",
+    "sessions",
+    "bookmarks",
+    "history",
+    "storage"
+  ],
+  "background": {
+    "scripts": ["background.js"]
+  },
+  "content_scripts": [
+    {
+      "matches": ["<all_urls>"],
+      "js": ["content.js"],
+      "run_at": "document_start",
+      "all_frames": true
+    }
+  ]
+}
