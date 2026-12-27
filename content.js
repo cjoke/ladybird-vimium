@@ -20,6 +20,10 @@
     NORMAL: "normal",
     INSERT: "insert",
     HINTS: "hints",
+    VOMNIBAR: "vomnibar",
+    FIND: "find",
+    MARK_SET: "mark-set",
+    MARK_JUMP: "mark-jump",
   };
 
   const HINT_ACTION = {
@@ -29,12 +33,19 @@
   };
 
   const HELP_ENTRIES = [
-    ["j / k", "Scroll down / up"],
-    ["h / l", "Scroll left / right"],
+    ["j / k / h / l", "Scroll down / up / left / right"],
     ["d / u", "Scroll half-page down / up"],
     ["gg / G", "Scroll to top / bottom"],
     ["f / F", "Link hints (current tab / new background tab)"],
     ["yf", "Copy link URL via hints"],
+    ["/", "Find in page (n / N for next / previous match)"],
+    ["o / O", "Open URL, bookmark, or history (current / new tab)"],
+    ["ge / gE", "Edit active URL (current / new tab)"],
+    ["b / B", "Search & open bookmarks (current / new tab; Ctrl+d deletes saved)"],
+    ["gb", "Bookmark active page (title editable)"],
+    ["T", "Search & switch open tabs"],
+    ["m<a-z> / `<a-z>", "Set / jump to local page scroll mark"],
+    ["m<A-Z> / `<A-Z>", "Set / jump to global URL mark"],
     ["H / L", "History back / forward"],
     ["r / R", "Reload / hard reload"],
     ["yy", "Copy current URL"],
@@ -63,9 +74,21 @@
     hintAction: null,
     hintInput: "",
     hints: [],
+    localMarks: new Map(),
+    // Vomnibar state
+    vomnibarMode: null, // "omni" | "bookmarks" | "tabs" | "edit-url" | "add-bookmark"
+    vomnibarNewTab: false,
+    vomnibarItems: [],
+    vomnibarSelected: -1,
+    vomnibarQueryId: 0,
+    vomnibarDebounce: null,
+    // Find state
+    findQuery: "",
+    findMatches: [],
+    findIndex: -1,
   };
 
-  // --- Background messaging helper ---
+  // --- Background messaging helpers ---
 
   async function sendBackground(message) {
     if (!ext?.runtime?.sendMessage) {
@@ -82,7 +105,7 @@
   async function runBackgroundCommand(message) {
     const res = await sendBackground(message);
     if (res?.message) {
-      renderHud(res.message, 1500);
+      renderHud(res.message, 1600);
     }
     return res;
   }
@@ -136,13 +159,21 @@
     return state.manualInsert || isEditableElement(getDeepActiveElement());
   }
 
-  // --- Shadow DOM UI Host (HUD, Help Overlay, Link Hints) ---
+  // --- Shadow DOM UI Host (HUD, Help, Hints, Vomnibar, Find Bar) ---
 
   let uiHost = null;
   let uiShadow = null;
   let hudBadge = null;
   let helpOverlay = null;
   let hintsLayer = null;
+  let vomnibarBackdrop = null;
+  let vomnibarHeaderLabel = null;
+  let vomnibarHeaderHint = null;
+  let vomnibarInput = null;
+  let vomnibarList = null;
+  let findBar = null;
+  let findInput = null;
+  let findCount = null;
   let toastTimer = null;
 
   function buildHelpDialog() {
@@ -180,6 +211,70 @@
     return backdrop;
   }
 
+  function buildVomnibar() {
+    const backdrop = document.createElement("div");
+    backdrop.className = "lv-vomnibar-backdrop";
+    backdrop.addEventListener("mousedown", (event) => {
+      if (event.target === backdrop) {
+        closeVomnibar();
+      }
+    });
+
+    const box = document.createElement("div");
+    box.className = "lv-vomnibar";
+    box.setAttribute("role", "dialog");
+    box.setAttribute("aria-label", "Vomnibar");
+
+    const header = document.createElement("div");
+    header.className = "lv-vomnibar-header";
+    vomnibarHeaderLabel = document.createElement("span");
+    vomnibarHeaderLabel.className = "lv-vomnibar-mode";
+    vomnibarHeaderHint = document.createElement("span");
+    vomnibarHeaderHint.className = "lv-vomnibar-hint";
+    header.append(vomnibarHeaderLabel, vomnibarHeaderHint);
+
+    vomnibarInput = document.createElement("input");
+    vomnibarInput.type = "text";
+    vomnibarInput.className = "lv-vomnibar-input";
+    vomnibarInput.autocomplete = "off";
+    vomnibarInput.spellcheck = false;
+    vomnibarInput.addEventListener("input", onVomnibarInput);
+    vomnibarInput.addEventListener("keydown", onVomnibarKeyDown);
+
+    vomnibarList = document.createElement("div");
+    vomnibarList.className = "lv-vomnibar-list";
+
+    box.append(header, vomnibarInput, vomnibarList);
+    backdrop.append(box);
+    return backdrop;
+  }
+
+  function buildFindBar() {
+    const bar = document.createElement("div");
+    bar.className = "lv-findbar";
+
+    const slash = document.createElement("span");
+    slash.className = "lv-findbar-prefix";
+    slash.textContent = "/";
+
+    findInput = document.createElement("input");
+    findInput.type = "text";
+    findInput.className = "lv-findbar-input";
+    findInput.placeholder = "Find in page…";
+    findInput.autocomplete = "off";
+    findInput.spellcheck = false;
+    findInput.addEventListener("input", () => {
+      runFind(findInput.value, { selectFirst: true });
+    });
+    findInput.addEventListener("keydown", onFindInputKeyDown);
+
+    findCount = document.createElement("span");
+    findCount.className = "lv-findbar-count";
+
+    bar.append(slash, findInput, findCount);
+    return bar;
+  }
+
   function ensureUi(allowSubframe = false) {
     if (!allowSubframe && window !== window.top) {
       return null;
@@ -207,7 +302,7 @@
         z-index: 2147483647;
         padding: 4px 10px;
         border-radius: 6px;
-        background: rgba(24, 24, 27, 0.92);
+        background: rgba(24, 24, 27, 0.94);
         color: #f4f4f5;
         border: 1px solid rgba(255, 255, 255, 0.16);
         font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -219,23 +314,13 @@
         white-space: nowrap;
         display: none;
       }
-      .lv-hud.visible {
-        display: block;
-      }
-      .lv-hud.insert {
-        border-color: #60a5fa;
-        color: #bfdbfe;
-      }
-      .lv-hud.hints {
-        border-color: #eab308;
-        color: #fef08a;
-      }
+      .lv-hud.visible { display: block; }
+      .lv-hud.insert { border-color: #60a5fa; color: #bfdbfe; }
+      .lv-hud.hints { border-color: #eab308; color: #fef08a; }
+
       .lv-hints-layer {
         position: fixed;
-        top: 0;
-        left: 0;
-        width: 100vw;
-        height: 100vh;
+        inset: 0;
         z-index: 2147483645;
         pointer-events: none;
       }
@@ -254,19 +339,12 @@
         pointer-events: none;
         white-space: nowrap;
       }
-      .lv-hint.hidden {
-        display: none;
-      }
-      .lv-hint-matched {
-        color: #a16207;
-        opacity: 0.65;
-      }
+      .lv-hint.hidden { display: none; }
+      .lv-hint-matched { color: #a16207; opacity: 0.65; }
+
       .lv-help-backdrop {
         position: fixed;
-        top: 0;
-        left: 0;
-        width: 100vw;
-        height: 100vh;
+        inset: 0;
         z-index: 2147483646;
         background: rgba(0, 0, 0, 0.58);
         display: none;
@@ -274,19 +352,17 @@
         justify-content: center;
         pointer-events: auto;
       }
-      .lv-help-backdrop.visible {
-        display: flex;
-      }
+      .lv-help-backdrop.visible { display: flex; }
       .lv-help-dialog {
         background: #18181b;
         color: #f4f4f5;
         border: 1px solid rgba(255, 255, 255, 0.16);
         border-radius: 10px;
         padding: 18px 22px;
-        width: min(600px, 90vw);
-        max-height: 82vh;
+        width: min(640px, 92vw);
+        max-height: 84vh;
         overflow: auto;
-        font: 13px/1.5 system-ui, -apple-system, sans-serif;
+        font: 13px/1.45 system-ui, -apple-system, sans-serif;
         box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
         pointer-events: auto;
       }
@@ -318,8 +394,147 @@
         color: #fde68a;
         font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       }
-      .lv-help-grid div {
-        color: #d4d4d8;
+      .lv-help-grid div { color: #d4d4d8; }
+
+      .lv-vomnibar-backdrop {
+        position: fixed;
+        inset: 0;
+        z-index: 2147483646;
+        background: rgba(0, 0, 0, 0.42);
+        display: none;
+        align-items: flex-start;
+        justify-content: center;
+        padding-top: 11vh;
+        box-sizing: border-box;
+        pointer-events: auto;
+      }
+      .lv-vomnibar-backdrop.visible { display: flex; }
+      .lv-vomnibar {
+        width: min(720px, 92vw);
+        background: #18181b;
+        color: #f4f4f5;
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        border-radius: 10px;
+        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.55);
+        overflow: hidden;
+        font: 13px/1.4 system-ui, -apple-system, sans-serif;
+        pointer-events: auto;
+      }
+      .lv-vomnibar-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        padding: 7px 14px 4px;
+        background: #202024;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+        font-size: 11px;
+      }
+      .lv-vomnibar-mode {
+        color: #fde68a;
+        font-weight: 600;
+        letter-spacing: 0.3px;
+        text-transform: uppercase;
+      }
+      .lv-vomnibar-hint {
+        color: #a1a1aa;
+      }
+      .lv-vomnibar-input {
+        width: 100%;
+        box-sizing: border-box;
+        padding: 11px 14px;
+        border: 0;
+        outline: none;
+        background: #18181b;
+        color: #fafafa;
+        font: 15px/1.4 system-ui, -apple-system, sans-serif;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+      }
+      .lv-vomnibar-list {
+        max-height: 52vh;
+        overflow-y: auto;
+      }
+      .lv-vomnibar-item {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        padding: 8px 14px;
+        cursor: pointer;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.05);
+      }
+      .lv-vomnibar-item:last-child { border-bottom: 0; }
+      .lv-vomnibar-item.selected {
+        background: #27272f;
+      }
+      .lv-vomnibar-tag {
+        flex: 0 0 auto;
+        padding: 1px 6px;
+        border-radius: 4px;
+        font: 600 10px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        text-transform: uppercase;
+        background: #27272a;
+        color: #a1a1aa;
+        border: 1px solid #3f3f46;
+      }
+      .lv-vomnibar-tag.bookmark { color: #fde68a; border-color: #854d0e; background: rgba(133, 77, 14, 0.25); }
+      .lv-vomnibar-tag.saved { color: #86efac; border-color: #166534; background: rgba(22, 101, 52, 0.25); }
+      .lv-vomnibar-tag.tab { color: #93c5fd; border-color: #1e40af; background: rgba(30, 64, 175, 0.25); }
+      .lv-vomnibar-tag.history { color: #d8b4fe; border-color: #6b21a8; background: rgba(107, 33, 168, 0.22); }
+      .lv-vomnibar-text {
+        min-width: 0;
+        flex: 1 1 auto;
+      }
+      .lv-vomnibar-title {
+        color: #f4f4f5;
+        font-size: 13px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .lv-vomnibar-url {
+        color: #9ca3af;
+        font-size: 11px;
+        white-space: nowrap;
+        overflow: hidden;
+        text-overflow: ellipsis;
+      }
+      .lv-vomnibar-empty {
+        padding: 12px 14px;
+        color: #a1a1aa;
+        font-size: 12px;
+      }
+
+      .lv-findbar {
+        position: fixed;
+        left: 12px;
+        bottom: 12px;
+        z-index: 2147483647;
+        display: none;
+        align-items: center;
+        gap: 6px;
+        padding: 5px 10px;
+        border-radius: 7px;
+        background: rgba(24, 24, 27, 0.96);
+        border: 1px solid rgba(255, 255, 255, 0.2);
+        box-shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+        font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        color: #f4f4f5;
+        pointer-events: auto;
+      }
+      .lv-findbar.visible { display: flex; }
+      .lv-findbar-prefix { color: #fde68a; font-weight: 700; }
+      .lv-findbar-input {
+        width: 240px;
+        border: 0;
+        outline: none;
+        background: transparent;
+        color: #fafafa;
+        font: 13px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      .lv-findbar-count {
+        color: #a1a1aa;
+        font-size: 11px;
+        min-width: 44px;
+        text-align: right;
       }
     `;
 
@@ -330,8 +545,10 @@
     hudBadge.className = "lv-hud";
 
     helpOverlay = buildHelpDialog();
+    vomnibarBackdrop = buildVomnibar();
+    findBar = buildFindBar();
 
-    uiShadow.append(style, hintsLayer, hudBadge, helpOverlay);
+    uiShadow.append(style, hintsLayer, hudBadge, helpOverlay, vomnibarBackdrop, findBar);
     parent.appendChild(uiHost);
     return uiShadow;
   }
@@ -366,6 +583,18 @@
             : "OPEN LINK";
       const suffix = state.hintInput ? `: ${state.hintInput.toUpperCase()}` : "";
       hudBadge.textContent = `-- ${modeLabel}${suffix} --`;
+      hudBadge.className = "lv-hud visible hints";
+      return;
+    }
+
+    if (state.mode === MODE.MARK_SET) {
+      hudBadge.textContent = "-- SET MARK (a-z local, A-Z global) --";
+      hudBadge.className = "lv-hud visible hints";
+      return;
+    }
+
+    if (state.mode === MODE.MARK_JUMP) {
+      hudBadge.textContent = "-- JUMP TO MARK (a-z / A-Z) --";
       hudBadge.className = "lv-hud visible hints";
       return;
     }
@@ -405,10 +634,646 @@
 
   if (window === window.top) {
     window.addEventListener("message", (event) => {
-      if (event.data && event.data.__ladybirdVimium === true && event.data.action === "toggle-help") {
+      if (!event.data || event.data.__ladybirdVimium !== true) {
+        return;
+      }
+      if (event.data.action === "toggle-help") {
         setHelpVisible(!state.helpVisible);
+      } else if (event.data.action === "open-vomnibar") {
+        openVomnibar(event.data.mode, event.data.newTab, event.data.initialValue);
       }
     });
+  }
+
+  // --- Vomnibar (o / O / ge / gE / T / b / B / gb) ---
+
+  function openVomnibar(vomnibarMode, newTab = false, initialValue = "") {
+    if (window !== window.top) {
+      try {
+        window.top.postMessage(
+          {
+            __ladybirdVimium: true,
+            action: "open-vomnibar",
+            mode: vomnibarMode,
+            newTab,
+            initialValue,
+          },
+          "*"
+        );
+      } catch {
+        // Ignore cross-origin restrictions
+      }
+      return;
+    }
+
+    if (!ensureUi()) {
+      return;
+    }
+
+    clearHints();
+    if (state.helpVisible) {
+      setHelpVisible(false);
+    }
+    if (state.mode === MODE.FIND) {
+      closeFindBar(false);
+    }
+
+    state.mode = MODE.VOMNIBAR;
+    state.vomnibarMode = vomnibarMode;
+    state.vomnibarNewTab = Boolean(newTab);
+    state.vomnibarItems = [];
+    state.vomnibarSelected = -1;
+
+    const labels = {
+      omni: newTab ? "Open (New Tab)" : "Open",
+      "edit-url": newTab ? "Edit URL (New Tab)" : "Edit Active URL",
+      bookmarks: newTab ? "Bookmarks (New Tab)" : "Bookmarks",
+      tabs: "Switch Tab",
+      "add-bookmark": "Save Bookmark",
+    };
+
+    const hints = {
+      omni: "Enter: open · Shift+Enter: flip tab · Esc: close",
+      "edit-url": "Edit URL & press Enter · Shift+Enter: flip tab · Esc: close",
+      bookmarks: "Enter: open · Ctrl+d: delete saved · Esc: close",
+      tabs: "Enter: switch tab · Esc: close",
+      "add-bookmark": "Edit title & press Enter to save · Esc: cancel",
+    };
+
+    const placeholders = {
+      omni: "Type a URL, search query, bookmark, or history…",
+      "edit-url": "Edit current URL…",
+      bookmarks: "Search bookmarks…",
+      tabs: "Search open tabs…",
+      "add-bookmark": "Bookmark title…",
+    };
+
+    vomnibarHeaderLabel.textContent = labels[vomnibarMode] || "Open";
+    vomnibarHeaderHint.textContent = hints[vomnibarMode] || "";
+    vomnibarInput.placeholder = placeholders[vomnibarMode] || "";
+    vomnibarInput.value = initialValue;
+
+    vomnibarBackdrop.classList.add("visible");
+    vomnibarInput.focus();
+    const len = vomnibarInput.value.length;
+    try {
+      if (vomnibarMode === "add-bookmark") {
+        vomnibarInput.setSelectionRange(0, len);
+      } else {
+        vomnibarInput.setSelectionRange(len, len);
+      }
+    } catch {
+      // Ignore selection error
+    }
+
+    renderHud();
+
+    if (vomnibarMode === "add-bookmark") {
+      renderAddBookmarkPreview();
+    } else if (vomnibarMode === "edit-url") {
+      state.vomnibarItems = [];
+      renderVomnibarList();
+    } else {
+      scheduleVomnibarSearch(true);
+    }
+  }
+
+  function closeVomnibar() {
+    if (state.vomnibarDebounce) {
+      clearTimeout(state.vomnibarDebounce);
+      state.vomnibarDebounce = null;
+    }
+    state.vomnibarQueryId += 1;
+    state.vomnibarItems = [];
+    state.vomnibarSelected = -1;
+    state.vomnibarMode = null;
+    if (vomnibarBackdrop) {
+      vomnibarBackdrop.classList.remove("visible");
+    }
+    if (vomnibarInput) {
+      vomnibarInput.blur();
+    }
+    if (state.mode === MODE.VOMNIBAR) {
+      state.mode = MODE.NORMAL;
+    }
+    renderHud();
+  }
+
+  function renderAddBookmarkPreview() {
+    vomnibarList.replaceChildren();
+    const row = document.createElement("div");
+    row.className = "lv-vomnibar-item selected";
+
+    const tag = document.createElement("span");
+    tag.className = "lv-vomnibar-tag saved";
+    tag.textContent = "save";
+
+    const text = document.createElement("div");
+    text.className = "lv-vomnibar-text";
+    const titleEl = document.createElement("div");
+    titleEl.className = "lv-vomnibar-title";
+    titleEl.textContent = vomnibarInput.value.trim() || document.title || window.location.href;
+    const urlEl = document.createElement("div");
+    urlEl.className = "lv-vomnibar-url";
+    urlEl.textContent = window.location.href;
+
+    text.append(titleEl, urlEl);
+    row.append(tag, text);
+    row.addEventListener("mousedown", (event) => {
+      event.preventDefault();
+      commitVomnibar(false);
+    });
+    vomnibarList.append(row);
+  }
+
+  function renderVomnibarList() {
+    vomnibarList.replaceChildren();
+    const items = state.vomnibarItems;
+
+    if (items.length === 0) {
+      const empty = document.createElement("div");
+      empty.className = "lv-vomnibar-empty";
+      if (state.vomnibarMode === "edit-url") {
+        empty.textContent = "Press Enter to navigate to the edited URL.";
+      } else if (state.vomnibarMode === "bookmarks") {
+        empty.textContent = "No matching bookmarks. Use gb to bookmark the current page.";
+      } else if (state.vomnibarMode === "tabs") {
+        empty.textContent = "No matching open tabs.";
+      } else if (vomnibarInput.value.trim()) {
+        const normalized = normalizeNavigationInput(vomnibarInput.value);
+        empty.textContent = `Press Enter to open ${normalized}`;
+      } else {
+        empty.textContent = "Type a URL, search term, or choose from bookmarks & history.";
+      }
+      vomnibarList.append(empty);
+      return;
+    }
+
+    const fragment = document.createDocumentFragment();
+    items.forEach((item, idx) => {
+      const row = document.createElement("div");
+      row.className = idx === state.vomnibarSelected ? "lv-vomnibar-item selected" : "lv-vomnibar-item";
+
+      const tag = document.createElement("span");
+      const tagClass = item.custom ? "saved" : item.kind || "";
+      tag.className = `lv-vomnibar-tag ${tagClass}`;
+      tag.textContent = item.source || item.kind || "url";
+
+      const text = document.createElement("div");
+      text.className = "lv-vomnibar-text";
+      const titleEl = document.createElement("div");
+      titleEl.className = "lv-vomnibar-title";
+      titleEl.textContent = item.title || item.url;
+      const urlEl = document.createElement("div");
+      urlEl.className = "lv-vomnibar-url";
+      urlEl.textContent = item.url || "";
+
+      text.append(titleEl, urlEl);
+      row.append(tag, text);
+
+      row.addEventListener("mousedown", (event) => {
+        event.preventDefault();
+        state.vomnibarSelected = idx;
+        commitVomnibar(event.shiftKey || event.ctrlKey);
+      });
+      fragment.append(row);
+    });
+
+    vomnibarList.append(fragment);
+    if (state.vomnibarSelected >= 0) {
+      const selectedEl = vomnibarList.children[state.vomnibarSelected];
+      selectedEl?.scrollIntoView?.({ block: "nearest" });
+    }
+  }
+
+  function scheduleVomnibarSearch(immediate = false) {
+    if (state.vomnibarDebounce) {
+      clearTimeout(state.vomnibarDebounce);
+      state.vomnibarDebounce = null;
+    }
+
+    const run = async () => {
+      const queryId = ++state.vomnibarQueryId;
+      const query = vomnibarInput.value;
+      const mode = state.vomnibarMode === "edit-url" ? "omni" : state.vomnibarMode;
+      const res = await sendBackground({ type: "vomnibar-search", mode, query });
+      if (queryId !== state.vomnibarQueryId || state.mode !== MODE.VOMNIBAR) {
+        return;
+      }
+      const items = Array.isArray(res?.items) ? res.items : [];
+      state.vomnibarItems = items;
+      if (state.vomnibarMode === "tabs" || state.vomnibarMode === "bookmarks") {
+        state.vomnibarSelected = items.length > 0 ? 0 : -1;
+      } else {
+        // In omni / edit-url, leave selection at -1 when typing so Enter uses the typed URL/search unless user arrows down.
+        state.vomnibarSelected = !query.trim() && items.length > 0 ? 0 : -1;
+      }
+      renderVomnibarList();
+    };
+
+    if (immediate) {
+      run();
+    } else {
+      state.vomnibarDebounce = setTimeout(run, 60);
+    }
+  }
+
+  function onVomnibarInput() {
+    if (state.vomnibarMode === "add-bookmark") {
+      renderAddBookmarkPreview();
+      return;
+    }
+    if (state.vomnibarMode === "edit-url") {
+      state.vomnibarItems = [];
+      state.vomnibarSelected = -1;
+      renderVomnibarList();
+      return;
+    }
+    scheduleVomnibarSearch(false);
+  }
+
+  async function commitVomnibar(flipTab) {
+    const mode = state.vomnibarMode;
+    const raw = vomnibarInput.value;
+    const newTab = flipTab ? !state.vomnibarNewTab : state.vomnibarNewTab;
+    const selected =
+      state.vomnibarSelected >= 0 && state.vomnibarSelected < state.vomnibarItems.length
+        ? state.vomnibarItems[state.vomnibarSelected]
+        : null;
+
+    if (mode === "add-bookmark") {
+      const title = raw.trim() || document.title || window.location.href;
+      const url = window.location.href;
+      closeVomnibar();
+      await runBackgroundCommand({ type: "bookmark-add", title, url });
+      return;
+    }
+
+    if (mode === "tabs") {
+      if (!selected) {
+        closeVomnibar();
+        return;
+      }
+      closeVomnibar();
+      await runBackgroundCommand({ type: "activate-tab", tabId: selected.tabId, windowId: selected.windowId });
+      return;
+    }
+
+    if (selected) {
+      closeVomnibar();
+      if (selected.kind === "tab" && !newTab) {
+        await runBackgroundCommand({ type: "activate-tab", tabId: selected.tabId, windowId: selected.windowId });
+        return;
+      }
+      await openUrl(selected.url, newTab);
+      return;
+    }
+
+    const targetUrl = normalizeNavigationInput(raw);
+    closeVomnibar();
+    if (targetUrl) {
+      await openUrl(targetUrl, newTab);
+    }
+  }
+
+  async function deleteSelectedBookmark() {
+    if (state.vomnibarMode !== "bookmarks") {
+      return;
+    }
+    const selected =
+      state.vomnibarSelected >= 0 && state.vomnibarSelected < state.vomnibarItems.length
+        ? state.vomnibarItems[state.vomnibarSelected]
+        : null;
+    if (!selected) {
+      return;
+    }
+    if (!selected.custom) {
+      renderHud("Native Ladybird bookmarks must be removed in Ctrl+Shift+O", 2000);
+      return;
+    }
+    const res = await sendBackground({ type: "bookmark-remove", url: selected.url });
+    if (res?.message) {
+      renderHud(res.message, 1500);
+    }
+    scheduleVomnibarSearch(true);
+  }
+
+  function moveVomnibarSelection(delta) {
+    const len = state.vomnibarItems.length;
+    if (len === 0) {
+      return;
+    }
+    if (state.vomnibarSelected === -1) {
+      state.vomnibarSelected = delta > 0 ? 0 : len - 1;
+    } else {
+      state.vomnibarSelected = (state.vomnibarSelected + delta + len) % len;
+    }
+    renderVomnibarList();
+  }
+
+  function onVomnibarKeyDown(event) {
+    event.stopPropagation();
+
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeVomnibar();
+      return;
+    }
+
+    if (event.key === "Enter") {
+      event.preventDefault();
+      commitVomnibar(event.shiftKey || event.ctrlKey);
+      return;
+    }
+
+    if (
+      event.key === "ArrowDown" ||
+      (event.key === "Tab" && !event.shiftKey) ||
+      (event.ctrlKey && (event.key === "n" || event.key === "j"))
+    ) {
+      event.preventDefault();
+      moveVomnibarSelection(1);
+      return;
+    }
+
+    if (
+      event.key === "ArrowUp" ||
+      (event.key === "Tab" && event.shiftKey) ||
+      (event.ctrlKey && (event.key === "p" || event.key === "k"))
+    ) {
+      event.preventDefault();
+      moveVomnibarSelection(-1);
+      return;
+    }
+
+    if (event.ctrlKey && event.key.toLowerCase() === "d" && state.vomnibarMode === "bookmarks") {
+      event.preventDefault();
+      deleteSelectedBookmark();
+    }
+  }
+
+  // --- In-Page Find (/ , n , N) ---
+
+  const SKIP_FIND_TAGS = new Set(["SCRIPT", "STYLE", "NOSCRIPT", "TEXTAREA", "INPUT", "SELECT"]);
+
+  function collectFindMatches(query) {
+    if (!query) {
+      return [];
+    }
+    const needle = query.toLowerCase();
+    const matches = [];
+    const root = document.body || document.documentElement;
+    if (!root) {
+      return [];
+    }
+
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+      acceptNode(node) {
+        const parent = node.parentElement;
+        if (!parent || SKIP_FIND_TAGS.has(parent.tagName)) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        if (parent.id === "ladybird-vimium-ui-host" || parent.closest?.("#ladybird-vimium-ui-host")) {
+          return NodeFilter.FILTER_REJECT;
+        }
+        if (!node.nodeValue || !node.nodeValue.trim()) {
+          return NodeFilter.FILTER_SKIP;
+        }
+        const style = getComputedStyle(parent);
+        if (style.display === "none" || style.visibility === "hidden") {
+          return NodeFilter.FILTER_REJECT;
+        }
+        return NodeFilter.FILTER_ACCEPT;
+      },
+    });
+
+    let node;
+    while ((node = walker.nextNode())) {
+      const text = node.nodeValue.toLowerCase();
+      let pos = 0;
+      while ((pos = text.indexOf(needle, pos)) !== -1) {
+        matches.push({ node, start: pos, end: pos + needle.length });
+        pos += Math.max(1, needle.length);
+        if (matches.length >= 2000) {
+          return matches;
+        }
+      }
+    }
+    return matches;
+  }
+
+  function highlightFindMatch(index, showHudStatus = false) {
+    const matches = state.findMatches;
+    if (matches.length === 0) {
+      state.findIndex = -1;
+      if (findCount) {
+        findCount.textContent = state.findQuery ? "0/0" : "";
+      }
+      if (showHudStatus && state.findQuery) {
+        renderHud(`Pattern not found: ${state.findQuery}`, 1500);
+      }
+      return;
+    }
+
+    const wrapped = ((index % matches.length) + matches.length) % matches.length;
+    state.findIndex = wrapped;
+    const match = matches[wrapped];
+
+    try {
+      const range = document.createRange();
+      range.setStart(match.node, match.start);
+      range.setEnd(match.node, match.end);
+
+      const sel = window.getSelection();
+      if (sel) {
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+
+      const rect = range.getBoundingClientRect();
+      if (rect.top < 0 || rect.bottom > window.innerHeight) {
+        const el = match.node.parentElement;
+        el?.scrollIntoView?.({ block: "center", inline: "nearest" });
+      }
+    } catch {
+      // Ignore stale text node if page mutated
+    }
+
+    const counter = `${wrapped + 1}/${matches.length}`;
+    if (findCount) {
+      findCount.textContent = counter;
+    }
+    if (showHudStatus) {
+      renderHud(`/${state.findQuery} (${counter})`, 1400);
+    }
+  }
+
+  function runFind(query, { selectFirst = true } = {}) {
+    state.findQuery = query;
+    state.findMatches = collectFindMatches(query);
+    if (state.findMatches.length === 0) {
+      window.getSelection()?.removeAllRanges?.();
+      highlightFindMatch(-1, false);
+      return;
+    }
+    if (selectFirst) {
+      // Start at the first match at or below the top of the current viewport.
+      let startIdx = 0;
+      for (let i = 0; i < state.findMatches.length; i += 1) {
+        const el = state.findMatches[i].node.parentElement;
+        if (el && el.getBoundingClientRect().top >= 0) {
+          startIdx = i;
+          break;
+        }
+      }
+      highlightFindMatch(startIdx, false);
+    }
+  }
+
+  function stepFind(direction, count = 1) {
+    if (!state.findQuery) {
+      renderHud("No active search (press /)", 1400);
+      return;
+    }
+    // Re-collect in case DOM updated since last search.
+    const prevIdx = state.findIndex;
+    state.findMatches = collectFindMatches(state.findQuery);
+    if (state.findMatches.length === 0) {
+      highlightFindMatch(-1, true);
+      return;
+    }
+    const base = prevIdx >= 0 ? prevIdx : direction > 0 ? -1 : 0;
+    highlightFindMatch(base + direction * count, true);
+  }
+
+  function openFindBar() {
+    if (!ensureUi(true)) {
+      return;
+    }
+    clearHints();
+    if (state.mode === MODE.VOMNIBAR) {
+      closeVomnibar();
+    }
+    state.mode = MODE.FIND;
+    findInput.value = state.findQuery;
+    findCount.textContent =
+      state.findQuery && state.findMatches.length > 0
+        ? `${state.findIndex + 1}/${state.findMatches.length}`
+        : "";
+    findBar.classList.add("visible");
+    findInput.focus();
+    findInput.select();
+    renderHud();
+  }
+
+  function closeFindBar(clearSelection) {
+    if (findBar) {
+      findBar.classList.remove("visible");
+    }
+    if (findInput) {
+      findInput.blur();
+    }
+    if (clearSelection) {
+      state.findQuery = "";
+      state.findMatches = [];
+      state.findIndex = -1;
+      window.getSelection()?.removeAllRanges?.();
+    }
+    if (state.mode === MODE.FIND) {
+      state.mode = MODE.NORMAL;
+    }
+    renderHud();
+  }
+
+  function onFindInputKeyDown(event) {
+    event.stopPropagation();
+
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeFindBar(true);
+      return;
+    }
+
+    if (event.key === "Enter") {
+      event.preventDefault();
+      const query = findInput.value;
+      closeFindBar(false);
+      if (query) {
+        if (state.findMatches.length === 0) {
+          runFind(query, { selectFirst: true });
+        }
+        if (state.findMatches.length > 0) {
+          renderHud(`/${query} (${state.findIndex + 1}/${state.findMatches.length})`, 1400);
+        } else {
+          renderHud(`Pattern not found: ${query}`, 1500);
+        }
+      }
+    }
+  }
+
+  // --- Local & Global Marks (m<key> / `<key>) ---
+
+  async function handleMarkKeyDown(event) {
+    if (event.key === "Escape") {
+      state.mode = MODE.NORMAL;
+      renderHud();
+      consumeEvent(event);
+      return;
+    }
+    if (event.ctrlKey || event.altKey || event.metaKey || event.key.length !== 1) {
+      return;
+    }
+
+    const markKey = event.key;
+    const isSetting = state.mode === MODE.MARK_SET;
+    state.mode = MODE.NORMAL;
+    consumeEvent(event);
+
+    if (!/^[a-zA-Z]$/.test(markKey)) {
+      renderHud("Mark must be a-z (local) or A-Z (global)", 1500);
+      return;
+    }
+
+    const isGlobal = markKey === markKey.toUpperCase();
+    if (isSetting) {
+      if (isGlobal) {
+        await runBackgroundCommand({
+          type: "mark-set",
+          key: markKey,
+          url: window.location.href,
+          title: document.title || window.location.href,
+          scrollX: window.scrollX,
+          scrollY: window.scrollY,
+        });
+      } else {
+        state.localMarks.set(markKey, { x: window.scrollX, y: window.scrollY });
+        renderHud(`Set local mark '${markKey}'`, 1400);
+      }
+      return;
+    }
+
+    // Jumping to mark
+    if (isGlobal) {
+      const res = await sendBackground({ type: "mark-get", key: markKey });
+      if (!res?.ok || !res.mark?.url) {
+        renderHud(res?.message || `Global mark '${markKey}' not set`, 1500);
+        return;
+      }
+      if (res.mark.url === window.location.href) {
+        window.scrollTo({ left: res.mark.scrollX || 0, top: res.mark.scrollY || 0, behavior: "instant" });
+      } else {
+        await openUrl(res.mark.url, false);
+      }
+      return;
+    }
+
+    const local = state.localMarks.get(markKey);
+    if (!local) {
+      renderHud(`Local mark '${markKey}' not set`, 1400);
+      return;
+    }
+    window.scrollTo({ left: local.x, top: local.y, behavior: CONFIG.smoothScroll ? "smooth" : "instant" });
+    renderHud(`Jumped to mark '${markKey}'`, 1200);
   }
 
   // --- Link Hints (f / F / yf) ---
@@ -874,6 +1739,17 @@
     return `${CONFIG.searchUrl}${encodeURIComponent(text)}`;
   }
 
+  async function openUrl(url, newTab) {
+    if (newTab) {
+      await runBackgroundCommand({ type: "open-tab", url, active: true });
+      return;
+    }
+    const res = await sendBackground({ type: "navigate-current", url });
+    if (!res?.ok) {
+      window.location.assign(url);
+    }
+  }
+
   async function openClipboard(newTab) {
     const text = await readFromClipboard();
     if (text === null) {
@@ -885,14 +1761,7 @@
       renderHud("Clipboard is empty", 1400);
       return;
     }
-    if (newTab) {
-      await runBackgroundCommand({ type: "open-tab", url, active: true });
-    } else {
-      const res = await sendBackground({ type: "navigate-current", url });
-      if (!res?.ok) {
-        window.location.assign(url);
-      }
-    }
+    await openUrl(url, newTab);
   }
 
   function goUpUrl(steps) {
@@ -985,6 +1854,31 @@
     F: () => startHints(HINT_ACTION.NEW_TAB),
     yf: () => startHints(HINT_ACTION.YANK),
 
+    // Find in page
+    "/": () => openFindBar(),
+    n: (count) => stepFind(1, count),
+    N: (count) => stepFind(-1, count),
+
+    // Vomnibar, bookmarks, active URL edit, tab switcher
+    o: () => openVomnibar("omni", false, ""),
+    O: () => openVomnibar("omni", true, ""),
+    ge: () => openVomnibar("edit-url", false, window.location.href),
+    gE: () => openVomnibar("edit-url", true, window.location.href),
+    b: () => openVomnibar("bookmarks", false, ""),
+    B: () => openVomnibar("bookmarks", true, ""),
+    gb: () => openVomnibar("add-bookmark", false, document.title || window.location.href),
+    T: () => openVomnibar("tabs", false, ""),
+
+    // Local & global marks
+    m: () => {
+      state.mode = MODE.MARK_SET;
+      renderHud();
+    },
+    "`": () => {
+      state.mode = MODE.MARK_JUMP;
+      renderHud();
+    },
+
     // History & page actions
     H: (count) => window.history.go(-count),
     L: (count) => window.history.go(count),
@@ -1074,6 +1968,25 @@
       return;
     }
 
+    if (state.mode === MODE.VOMNIBAR) {
+      closeVomnibar();
+      consumeEvent(event);
+      return;
+    }
+
+    if (state.mode === MODE.FIND) {
+      closeFindBar(true);
+      consumeEvent(event);
+      return;
+    }
+
+    if (state.mode === MODE.MARK_SET || state.mode === MODE.MARK_JUMP) {
+      state.mode = MODE.NORMAL;
+      renderHud();
+      consumeEvent(event);
+      return;
+    }
+
     if (state.helpVisible) {
       setHelpVisible(false);
       consumeEvent(event);
@@ -1106,8 +2019,21 @@
       return;
     }
 
+    // Let our own Vomnibar / Find inputs handle their own key events.
+    if (state.mode === MODE.VOMNIBAR || state.mode === MODE.FIND) {
+      if (event.key === "Escape") {
+        handleEscape(event);
+      }
+      return;
+    }
+
     if (state.mode === MODE.HINTS) {
       handleHintKeyDown(event);
+      return;
+    }
+
+    if (state.mode === MODE.MARK_SET || state.mode === MODE.MARK_JUMP) {
+      handleMarkKeyDown(event);
       return;
     }
 

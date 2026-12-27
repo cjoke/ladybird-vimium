@@ -52,13 +52,13 @@ A lightweight, Vimium-style WebExtension built for Ladybird (standard WebExtensi
 
 ## Milestone 4 — Search, Omnibox, Bookmarks & Help HUD
 - [x] `?` — toggle keyboard-shortcut cheat-sheet overlay
-- [ ] `/` — in-page find bar (`n` / `N` next/previous match, `Esc` to exit)
-- [ ] `o` / `O` — Vomnibar-style launcher overlay (open URL / search / bookmarks / history in current or new tab)
-- [ ] `ge` / `gE` — edit active URL in Vomnibar and open in current / new tab
-- [ ] `T` — quick switcher over open tabs (`tabs.query`)
-- [ ] Bookmarks (Vimium-style search, open, and create):
-  - `b` / `B` — search & open bookmarks in current / new tab (`bookmarks.search` + `bookmarks.getRecent` + extension-local bookmarks)
-  - Create / delete bookmarks: Ladybird's `bookmarks` API is currently read-only (`getTree`/`search`/`getRecent` only; no `bookmarks.create` yet), so store extension-created bookmarks & Vimium marks (`m<key>` / `` `<key> ``) in `storage.local` and merge them into `b`/`B`, with automatic fallback to `bookmarks.create()` once Ladybird adds write support (native `Ctrl+D` bookmarks already show up in `b`/`B`)
+- [x] `/` — in-page find bar (`n` / `N` next/previous match, `Esc` to exit)
+- [x] `o` / `O` — Vomnibar-style launcher overlay (open URL / search / bookmarks / history in current or new tab)
+- [x] `ge` / `gE` — edit active URL in Vomnibar and open in current / new tab
+- [x] `T` — quick switcher over open tabs (`tabs.query`)
+- [x] Bookmarks (Vimium-style search, open, and create):
+  - `b` / `B` — search & open bookmarks in current / new tab (`bookmarks.search` + `bookmarks.getRecent` + extension-local bookmarks; `Ctrl+d` deletes saved bookmarks)
+  - `gb` — save/create bookmark for active page (editable title; tries native `bookmarks.create()` first, falls back to `storage.local` merged into `b`/`B`) + Vimium marks (`m<a-z>` / `` `<a-z> `` local scroll marks, `m<A-Z>` / `` `<A-Z> `` global URL marks)
 - [x] Minimal status/mode HUD in bottom-right corner (Insert mode badge, yanked URL toast, pending key sequence)
 
 ## Milestone 5 — Configuration & Polish

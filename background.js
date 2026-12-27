@@ -59,6 +59,177 @@ function wrapIndex(index, length) {
   return ((index % length) + length) % length;
 }
 
+// --- Storage helpers (custom bookmarks & global marks) ---
+
+async function getStorageKey(key, fallback) {
+  if (!ext.storage?.local?.get) {
+    return fallback;
+  }
+  try {
+    const data = await ext.storage.local.get(key);
+    return data && data[key] !== undefined ? data[key] : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+async function setStorageKey(key, value) {
+  if (!ext.storage?.local?.set) {
+    throw new Error("storage.local unavailable");
+  }
+  await ext.storage.local.set({ [key]: value });
+}
+
+function matchesQueryTerms(haystack, terms) {
+  if (terms.length === 0) {
+    return true;
+  }
+  const lower = haystack.toLowerCase();
+  return terms.every((term) => lower.includes(term));
+}
+
+function scoreResult(title, url, terms, baseBoost = 0) {
+  let score = baseBoost;
+  const lowerTitle = (title || "").toLowerCase();
+  const lowerUrl = (url || "").toLowerCase();
+  for (const term of terms) {
+    if (lowerTitle.startsWith(term)) {
+      score += 40;
+    } else if (lowerTitle.includes(term)) {
+      score += 20;
+    }
+    if (lowerUrl.includes(term)) {
+      score += 10;
+    }
+  }
+  return score;
+}
+
+async function queryMergedBookmarks(query) {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const customList = await getStorageKey("customBookmarks", []);
+  const results = [];
+  const seenUrls = new Set();
+
+  // 1. Extension-saved bookmarks (newest first)
+  if (Array.isArray(customList)) {
+    const sorted = [...customList].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
+    for (const item of sorted) {
+      if (!item?.url) {
+        continue;
+      }
+      if (!matchesQueryTerms(`${item.title || ""} ${item.url}`, terms)) {
+        continue;
+      }
+      seenUrls.add(item.url);
+      results.push({
+        kind: "bookmark",
+        source: "saved",
+        custom: true,
+        title: item.title || item.url,
+        url: item.url,
+        score: scoreResult(item.title, item.url, terms, 35),
+      });
+    }
+  }
+
+  // 2. Native browser bookmarks (read-only API in Ladybird)
+  if (ext.bookmarks) {
+    let nativeItems = [];
+    try {
+      if (query.trim()) {
+        nativeItems = (await ext.bookmarks.search(query.trim())) || [];
+      } else if (ext.bookmarks.getRecent) {
+        nativeItems = (await ext.bookmarks.getRecent(50)) || [];
+      }
+    } catch {
+      nativeItems = [];
+    }
+
+    for (const item of nativeItems) {
+      if (!item?.url || seenUrls.has(item.url)) {
+        continue;
+      }
+      if (!matchesQueryTerms(`${item.title || ""} ${item.url}`, terms)) {
+        continue;
+      }
+      seenUrls.add(item.url);
+      results.push({
+        kind: "bookmark",
+        source: "bookmark",
+        custom: false,
+        title: item.title || item.url,
+        url: item.url,
+        score: scoreResult(item.title, item.url, terms, 30),
+      });
+    }
+  }
+
+  results.sort((a, b) => b.score - a.score);
+  return results;
+}
+
+async function queryOpenTabs(query, sender) {
+  const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const senderWindowId = sender?.tab?.windowId;
+  const senderTabId = sender?.tab?.id;
+  const tabs = await ext.tabs.query(
+    typeof senderWindowId === "number" ? { windowId: senderWindowId } : { currentWindow: true }
+  );
+  tabs.sort((a, b) => a.index - b.index);
+
+  const results = [];
+  for (const tab of tabs) {
+    const title = tab.title || tab.url || "Untitled";
+    const url = tab.url || "";
+    if (!matchesQueryTerms(`${title} ${url}`, terms)) {
+      continue;
+    }
+    results.push({
+      kind: "tab",
+      source: tab.id === senderTabId ? "current tab" : "tab",
+      tabId: tab.id,
+      windowId: tab.windowId,
+      title,
+      url,
+      active: tab.id === senderTabId,
+      pinned: Boolean(tab.pinned),
+      score: scoreResult(title, url, terms, tab.id === senderTabId ? 15 : 45),
+    });
+  }
+  if (terms.length > 0) {
+    results.sort((a, b) => b.score - a.score);
+  }
+  return results;
+}
+
+async function queryHistory(query) {
+  if (!ext.history?.search) {
+    return [];
+  }
+  const trimmed = query.trim();
+  const terms = trimmed.toLowerCase().split(/\s+/).filter(Boolean);
+  try {
+    const items =
+      (await ext.history.search({
+        text: trimmed,
+        startTime: 0,
+        maxResults: 30,
+      })) || [];
+    return items
+      .filter((item) => item?.url)
+      .map((item) => ({
+        kind: "history",
+        source: "history",
+        title: item.title || item.url,
+        url: item.url,
+        score: scoreResult(item.title, item.url, terms, 15 + Math.min(15, item.visitCount || 0)),
+      }));
+  } catch {
+    return [];
+  }
+}
+
 const HANDLERS = {
   async reload(message, sender) {
     const tabId = sender?.tab?.id;
@@ -98,6 +269,15 @@ const HANDLERS = {
       return { ok: false, error: "Missing tab or URL" };
     }
     await ext.tabs.update(tabId, { url });
+    return { ok: true };
+  },
+
+  async "activate-tab"(message) {
+    const tabId = Number(message.tabId);
+    if (!Number.isFinite(tabId)) {
+      return { ok: false, error: "Invalid tabId" };
+    }
+    await ext.tabs.update(tabId, { active: true });
     return { ok: true };
   },
 
@@ -229,6 +409,120 @@ const HANDLERS = {
     const muted = !currentTab.mutedInfo?.muted;
     await ext.tabs.update(currentTab.id, { muted });
     return { ok: true, message: muted ? "Muted tab" : "Unmuted tab" };
+  },
+
+  async "vomnibar-search"(message, sender) {
+    const mode = message.mode || "omni";
+    const query = typeof message.query === "string" ? message.query : "";
+
+    if (mode === "tabs") {
+      const items = await queryOpenTabs(query, sender);
+      return { ok: true, items: items.slice(0, 20) };
+    }
+
+    if (mode === "bookmarks") {
+      const items = await queryMergedBookmarks(query);
+      return { ok: true, items: items.slice(0, 25) };
+    }
+
+    // Default: omni (tabs + bookmarks + history, deduplicated by URL)
+    const [tabs, bookmarks, history] = await Promise.all([
+      queryOpenTabs(query, sender).catch(() => []),
+      queryMergedBookmarks(query).catch(() => []),
+      queryHistory(query).catch(() => []),
+    ]);
+
+    const seen = new Set();
+    const combined = [];
+    for (const item of [...bookmarks, ...tabs, ...history]) {
+      if (!item.url) {
+        continue;
+      }
+      if (item.kind === "tab" && item.active && !query.trim()) {
+        continue;
+      }
+      if (seen.has(item.url)) {
+        continue;
+      }
+      seen.add(item.url);
+      combined.push(item);
+    }
+    combined.sort((a, b) => b.score - a.score);
+    return { ok: true, items: combined.slice(0, 14) };
+  },
+
+  async "bookmark-add"(message) {
+    const url = typeof message.url === "string" ? message.url.trim() : "";
+    const title = (typeof message.title === "string" ? message.title.trim() : "") || url;
+    if (!url) {
+      return { ok: false, message: "Missing URL to bookmark" };
+    }
+
+    // Prefer native bookmarks.create() if/when Ladybird implements write support.
+    if (ext.bookmarks?.create) {
+      try {
+        await ext.bookmarks.create({ title, url });
+        return { ok: true, storage: "native", message: `Bookmarked: ${title}` };
+      } catch {
+        // Fall back to extension storage.local below.
+      }
+    }
+
+    const existing = await getStorageKey("customBookmarks", []);
+    const list = Array.isArray(existing) ? existing.filter((b) => b && b.url !== url) : [];
+    list.unshift({
+      title,
+      url,
+      createdAt: Date.now(),
+    });
+    await setStorageKey("customBookmarks", list);
+    return { ok: true, storage: "local", message: `Bookmarked: ${title}` };
+  },
+
+  async "bookmark-remove"(message) {
+    const url = typeof message.url === "string" ? message.url.trim() : "";
+    if (!url) {
+      return { ok: false, message: "Missing URL" };
+    }
+    const existing = await getStorageKey("customBookmarks", []);
+    if (!Array.isArray(existing)) {
+      return { ok: false, message: "Bookmark not found" };
+    }
+    const next = existing.filter((b) => b && b.url !== url);
+    if (next.length === existing.length) {
+      return { ok: false, message: "Browser bookmark must be removed in Ladybird" };
+    }
+    await setStorageKey("customBookmarks", next);
+    return { ok: true, message: "Removed bookmark" };
+  },
+
+  async "mark-set"(message) {
+    const key = typeof message.key === "string" ? message.key : "";
+    const url = typeof message.url === "string" ? message.url : "";
+    if (!key || !url) {
+      return { ok: false, message: "Invalid mark" };
+    }
+    const marks = await getStorageKey("globalMarks", {});
+    const updated = marks && typeof marks === "object" ? { ...marks } : {};
+    updated[key] = {
+      url,
+      title: message.title || url,
+      scrollX: Number(message.scrollX) || 0,
+      scrollY: Number(message.scrollY) || 0,
+      savedAt: Date.now(),
+    };
+    await setStorageKey("globalMarks", updated);
+    return { ok: true, message: `Set global mark '${key}'` };
+  },
+
+  async "mark-get"(message) {
+    const key = typeof message.key === "string" ? message.key : "";
+    const marks = await getStorageKey("globalMarks", {});
+    const mark = marks && typeof marks === "object" ? marks[key] : null;
+    if (!mark?.url) {
+      return { ok: false, message: `Global mark '${key}' not set` };
+    }
+    return { ok: true, mark };
   },
 };
 
