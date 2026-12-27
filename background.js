@@ -2,6 +2,15 @@
 
 const ext = globalThis.browser ?? globalThis.chrome;
 
+const DEFAULT_SETTINGS = {
+  scrollStep: 60,
+  smoothScroll: false,
+  hintChars: "sadfjklewcmpgh",
+  searchUrl: "https://duckduckgo.com/?q=",
+  customKeyMappings: "",
+  exclusionRules: [],
+};
+
 // Track current & previously active tab per window for the `^` command.
 const windowTabHistory = new Map();
 
@@ -59,7 +68,7 @@ function wrapIndex(index, length) {
   return ((index % length) + length) % length;
 }
 
-// --- Storage helpers (custom bookmarks & global marks) ---
+// --- Storage & Settings helpers ---
 
 async function getStorageKey(key, fallback) {
   if (!ext.storage?.local?.get) {
@@ -78,6 +87,64 @@ async function setStorageKey(key, value) {
     throw new Error("storage.local unavailable");
   }
   await ext.storage.local.set({ [key]: value });
+}
+
+function sanitizeSettings(raw) {
+  const input = raw && typeof raw === "object" ? raw : {};
+  const stepNum = Number(input.scrollStep);
+  const scrollStep = Number.isFinite(stepNum) ? Math.max(10, Math.min(400, Math.round(stepNum))) : DEFAULT_SETTINGS.scrollStep;
+
+  const rawHintChars = typeof input.hintChars === "string" ? input.hintChars.toLowerCase().replace(/\s+/g, "") : "";
+  const uniqueHintChars = Array.from(new Set(rawHintChars.split(""))).join("");
+  const hintChars = uniqueHintChars.length >= 2 ? uniqueHintChars : DEFAULT_SETTINGS.hintChars;
+
+  const searchUrl =
+    typeof input.searchUrl === "string" && input.searchUrl.trim().length > 0
+      ? input.searchUrl.trim()
+      : DEFAULT_SETTINGS.searchUrl;
+
+  const customKeyMappings = typeof input.customKeyMappings === "string" ? input.customKeyMappings : "";
+
+  const exclusionRules = Array.isArray(input.exclusionRules)
+    ? input.exclusionRules
+        .filter((r) => r && typeof r.pattern === "string" && r.pattern.trim().length > 0)
+        .map((r) => ({
+          pattern: r.pattern.trim(),
+          passKeys: typeof r.passKeys === "string" ? r.passKeys.trim() : "",
+        }))
+    : [];
+
+  return {
+    scrollStep,
+    smoothScroll: Boolean(input.smoothScroll),
+    hintChars,
+    searchUrl,
+    customKeyMappings,
+    exclusionRules,
+  };
+}
+
+async function loadSettings() {
+  const stored = await getStorageKey("settings", null);
+  return sanitizeSettings(stored);
+}
+
+async function broadcastSettings(settings) {
+  if (!ext.tabs?.query || !ext.tabs?.sendMessage) {
+    return;
+  }
+  try {
+    const tabs = await ext.tabs.query({});
+    await Promise.all(
+      tabs.map((tab) =>
+        tab.id != null
+          ? ext.tabs.sendMessage(tab.id, { type: "settings-updated", settings }).catch(() => {})
+          : Promise.resolve()
+      )
+    );
+  } catch {
+    // Ignore broadcast failures
+  }
 }
 
 function matchesQueryTerms(haystack, terms) {
@@ -111,7 +178,6 @@ async function queryMergedBookmarks(query) {
   const results = [];
   const seenUrls = new Set();
 
-  // 1. Extension-saved bookmarks (newest first)
   if (Array.isArray(customList)) {
     const sorted = [...customList].sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0));
     for (const item of sorted) {
@@ -133,7 +199,6 @@ async function queryMergedBookmarks(query) {
     }
   }
 
-  // 2. Native browser bookmarks (read-only API in Ladybird)
   if (ext.bookmarks) {
     let nativeItems = [];
     try {
@@ -231,6 +296,44 @@ async function queryHistory(query) {
 }
 
 const HANDLERS = {
+  async "get-settings"() {
+    const settings = await loadSettings();
+    return { ok: true, settings };
+  },
+
+  async "get-options-state"() {
+    const [settings, customBookmarks, globalMarks] = await Promise.all([
+      loadSettings(),
+      getStorageKey("customBookmarks", []),
+      getStorageKey("globalMarks", {}),
+    ]);
+    return { ok: true, settings, customBookmarks, globalMarks };
+  },
+
+  async "save-settings"(message) {
+    const settings = sanitizeSettings(message.settings);
+    await setStorageKey("settings", settings);
+    await broadcastSettings(settings);
+    return { ok: true, settings };
+  },
+
+  async "reset-settings"() {
+    const settings = sanitizeSettings(DEFAULT_SETTINGS);
+    await setStorageKey("settings", settings);
+    await broadcastSettings(settings);
+    return { ok: true, settings };
+  },
+
+  async "open-options"(_message, sender) {
+    const url = ext.runtime.getURL("options.html");
+    const createProps = { url, active: true };
+    if (sender?.tab && typeof sender.tab.windowId === "number") {
+      createProps.windowId = sender.tab.windowId;
+    }
+    await ext.tabs.create(createProps);
+    return { ok: true };
+  },
+
   async reload(message, sender) {
     const tabId = sender?.tab?.id;
     if (tabId == null) {
@@ -425,7 +528,6 @@ const HANDLERS = {
       return { ok: true, items: items.slice(0, 25) };
     }
 
-    // Default: omni (tabs + bookmarks + history, deduplicated by URL)
     const [tabs, bookmarks, history] = await Promise.all([
       queryOpenTabs(query, sender).catch(() => []),
       queryMergedBookmarks(query).catch(() => []),
@@ -458,7 +560,6 @@ const HANDLERS = {
       return { ok: false, message: "Missing URL to bookmark" };
     }
 
-    // Prefer native bookmarks.create() if/when Ladybird implements write support.
     if (ext.bookmarks?.create) {
       try {
         await ext.bookmarks.create({ title, url });
@@ -523,6 +624,18 @@ const HANDLERS = {
       return { ok: false, message: `Global mark '${key}' not set` };
     }
     return { ok: true, mark };
+  },
+
+  async "mark-remove"(message) {
+    const key = typeof message.key === "string" ? message.key : "";
+    const marks = await getStorageKey("globalMarks", {});
+    if (!marks || typeof marks !== "object" || !(key in marks)) {
+      return { ok: false, message: "Mark not found" };
+    }
+    const updated = { ...marks };
+    delete updated[key];
+    await setStorageKey("globalMarks", updated);
+    return { ok: true, message: `Removed global mark '${key}'` };
   },
 };
 

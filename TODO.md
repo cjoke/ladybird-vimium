@@ -5,7 +5,7 @@ A lightweight, Vimium-style WebExtension built for Ladybird (standard WebExtensi
 ## Dev & Testing Workflow
 - [x] Verify loading unpacked extension in Ladybird: `ladybird --load-extension ~/dev/ladybird-vimium`
 - [x] Confirm Manifest version & background script behavior in Ladybird (MV3 with `background.scripts` loads cleanly with zero warnings)
-- [ ] Add a small `pack.sh` / zip target for installing via `about:extensions`
+- [x] Add a small `pack.sh` / zip target for installing via `about:extensions`
 
 ## Milestone 1 — MVP (Core Navigation & Modes)
 - [x] Create `manifest.json`, `content.js`, `background.js` (HUD styles isolated inside Shadow DOM)
@@ -62,11 +62,12 @@ A lightweight, Vimium-style WebExtension built for Ladybird (standard WebExtensi
 - [x] Minimal status/mode HUD in bottom-right corner (Insert mode badge, yanked URL toast, pending key sequence)
 
 ## Milestone 5 — Configuration & Polish
-- [ ] Options page (`options.html` + `options.js`) backed by `storage.local`
-- [ ] Configurable settings:
+- [x] Options page (`options.html` + `options.css` + `options.js`, opened via `g,`, `?` overlay, or `about:extensions`) backed by `storage.local` with live broadcast to open tabs
+- [x] Configurable settings:
   - Scroll step size & smooth scroll toggle
-  - Custom hint characters
-  - Custom key remappings (`map`, `unmap`)
-  - Per-site exclusion rules (e.g., disable or restrict keys on Gmail, Docs, web IDEs)
-- [ ] Handle edge cases: iframes, Shadow DOM, SPAs (`pushState`), sites that call `stopPropagation()` on `keydown` (capture-phase listener)
-- [ ] Add `README.md` with install instructions & keybind reference
+  - Custom hint characters & default search engine URL
+  - Custom key remappings (`map`, `unmap`, `unmapAll`, `<a-key>`)
+  - Per-site exclusion rules (wildcards or `/regex/`, full disable or per-key passthrough)
+  - Saved bookmarks & global marks manager + JSON export/import
+- [x] Handle edge cases: iframes, Shadow DOM (`composedPath`), SPAs (`pushState` URL tracking), capture-phase `keydown`, cold-start settings retry
+- [x] Add `README.md` with install instructions & keybind reference

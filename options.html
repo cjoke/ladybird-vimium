@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ladybird-vimium Options</title>
+    <link rel="stylesheet" href="options.css" />
+  </head>
+  <body>
+    <main class="container">
+      <header class="page-header">
+        <div>
+          <h1>ladybird-vimium</h1>
+          <p class="subtitle">Keyboard navigation settings, custom mappings, and per-site exclusions.</p>
+        </div>
+        <div class="header-actions">
+          <button type="button" id="resetBtn" class="btn secondary">Reset Defaults</button>
+          <button type="button" id="saveBtn" class="btn primary">Save Settings</button>
+        </div>
+      </header>
+
+      <div id="statusBar" class="status-bar" role="status" aria-live="polite"></div>
+
+      <section class="card">
+        <h2>Scrolling &amp; Navigation</h2>
+        <div class="field-grid">
+          <label for="scrollStep">
+            Scroll step (px)
+            <span class="hint">Distance scrolled per j / k / h / l press (10–400).</span>
+          </label>
+          <input type="number" id="scrollStep" min="10" max="400" step="5" />
+
+          <label for="smoothScroll">
+            Smooth scrolling
+            <span class="hint">Animate scroll movements instead of jumping instantly.</span>
+          </label>
+          <div class="checkbox-wrap">
+            <input type="checkbox" id="smoothScroll" />
+            <span>Enable smooth scroll</span>
+          </div>
+
+          <label for="hintChars">
+            Link hint characters
+            <span class="hint">Characters used to generate f / F / yf badges (at least 2 unique letters).</span>
+          </label>
+          <input type="text" id="hintChars" spellcheck="false" autocomplete="off" />
+
+          <label for="searchUrl">
+            Default search URL
+            <span class="hint">Used when typing non-URL queries in o / O or p / P.</span>
+          </label>
+          <div>
+            <input type="url" id="searchUrl" spellcheck="false" autocomplete="off" />
+            <div class="preset-row">
+              <button type="button" class="chip" data-search="https://duckduckgo.com/?q=">DuckDuckGo</button>
+              <button type="button" class="chip" data-search="https://kagi.com/search?q=">Kagi</button>
+              <button type="button" class="chip" data-search="https://www.google.com/search?q=">Google</button>
+              <button type="button" class="chip" data-search="https://www.startpage.com/sp/search?query=">Startpage</button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Custom Key Mappings</h2>
+        <p class="section-desc">
+          One rule per line. Supports <code>map &lt;key&gt; &lt;commandOrDefaultKey&gt;</code>,
+          <code>unmap &lt;key&gt;</code>, <code>unmapAll</code>, and <code>#</code> comments.
+          Use <code>&lt;a-p&gt;</code> for Alt+key bindings.
+        </p>
+        <textarea
+          id="customKeyMappings"
+          rows="8"
+          spellcheck="false"
+          placeholder="# Examples:&#10;# map w scrollUp&#10;# map s scrollDown&#10;# map ,f f&#10;# unmap x"
+        ></textarea>
+        <div id="mappingWarnings" class="warnings"></div>
+        <details class="command-ref">
+          <summary>Available command names</summary>
+          <div id="commandRefList" class="command-list"></div>
+        </details>
+      </section>
+
+      <section class="card">
+        <div class="section-head">
+          <div>
+            <h2>Excluded URLs (Per-Site Rules)</h2>
+            <p class="section-desc">
+              Match URLs using wildcards (<code>*://mail.google.com/*</code>) or regex (<code>/^https:\/\/docs\./</code>).
+              Leave <strong>Pass keys</strong> blank to disable ladybird-vimium completely on that site, or list specific keys
+              (e.g. <code>jk/</code>) to pass only those keys through to the page.
+            </p>
+          </div>
+          <button type="button" id="addRuleBtn" class="btn secondary">Add Rule</button>
+        </div>
+        <div id="rulesContainer" class="rules-list"></div>
+      </section>
+
+      <section class="card">
+        <h2>Saved Bookmarks &amp; Global Marks</h2>
+        <p class="section-desc">
+          Bookmarks saved via <code>gb</code> and global marks set via <code>m&lt;A-Z&gt;</code> (stored in <code>storage.local</code>).
+        </p>
+        <div class="two-col">
+          <div>
+            <h3>Saved Bookmarks</h3>
+            <div id="bookmarksList" class="saved-list"></div>
+          </div>
+          <div>
+            <h3>Global Marks</h3>
+            <div id="marksList" class="saved-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>Backup &amp; Restore</h2>
+        <div class="backup-row">
+          <button type="button" id="exportBtn" class="btn secondary">Export Settings JSON</button>
+          <button type="button" id="importBtn" class="btn secondary">Import Settings JSON</button>
+          <input type="file" id="importFile" accept="application/json" hidden />
+        </div>
+      </section>
+
+      <footer class="page-footer">
+        <span>ladybird-vimium · MIT License</span>
+        <a
+          class="btn coffee"
+          href="https://paypal.me/allanolsen"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Buy me a coffee
+        </a>
+      </footer>
+    </main>
+
+    <script src="options.js"></script>
+  </body>
+</html>

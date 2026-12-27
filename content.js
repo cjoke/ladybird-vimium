@@ -14,6 +14,8 @@
     sequenceTimeoutMs: 1000,
     hintChars: "sadfjklewcmpgh",
     searchUrl: "https://duckduckgo.com/?q=",
+    customKeyMappings: "",
+    exclusionRules: [],
   };
 
   const MODE = {
@@ -60,6 +62,7 @@
     ["x / X", "Close tab (skips pinned) / restore closed tab"],
     ["<< / >>", "Move tab left / right"],
     ["Alt+p / Alt+m", "Pin / mute current tab"],
+    ["g,", "Open ladybird-vimium Options page"],
     ["i / Esc", "Enter Insert mode / exit mode or blur input"],
     ["? / g?", "Toggle this help"],
   ];
@@ -76,7 +79,7 @@
     hints: [],
     localMarks: new Map(),
     // Vomnibar state
-    vomnibarMode: null, // "omni" | "bookmarks" | "tabs" | "edit-url" | "add-bookmark"
+    vomnibarMode: null,
     vomnibarNewTab: false,
     vomnibarItems: [],
     vomnibarSelected: -1,
@@ -86,6 +89,10 @@
     findQuery: "",
     findMatches: [],
     findIndex: -1,
+    // Exclusion state (re-evaluated whenever SPA changes URL)
+    lastUrl: window.location.href,
+    siteDisabled: false,
+    passKeys: new Set(),
   };
 
   // --- Background messaging helpers ---
@@ -110,7 +117,77 @@
     return res;
   }
 
-  // --- Editable element detection (including open Shadow DOM) ---
+  // --- Exclusion rules & SPA URL tracking ---
+
+  function compileExclusionPattern(pattern) {
+    const trimmed = String(pattern || "").trim();
+    if (!trimmed) {
+      return null;
+    }
+    if (trimmed.length >= 2 && trimmed.startsWith("/") && trimmed.endsWith("/")) {
+      try {
+        return new RegExp(trimmed.slice(1, -1), "i");
+      } catch {
+        return null;
+      }
+    }
+    const escaped = trimmed.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+    try {
+      return new RegExp(`^${escaped}$`, "i");
+    } catch {
+      return null;
+    }
+  }
+
+  let compiledExclusionRules = [];
+
+  function rebuildExclusionRules() {
+    compiledExclusionRules = [];
+    for (const rule of CONFIG.exclusionRules || []) {
+      const regex = compileExclusionPattern(rule.pattern);
+      if (regex) {
+        compiledExclusionRules.push({
+          regex,
+          passKeys: String(rule.passKeys || ""),
+        });
+      }
+    }
+    evaluateExclusionsForUrl(window.location.href);
+  }
+
+  function evaluateExclusionsForUrl(url) {
+    state.lastUrl = url;
+    state.siteDisabled = false;
+    state.passKeys = new Set();
+
+    for (const rule of compiledExclusionRules) {
+      if (!rule.regex.test(url)) {
+        continue;
+      }
+      if (!rule.passKeys) {
+        state.siteDisabled = true;
+        return;
+      }
+      for (const ch of rule.passKeys) {
+        state.passKeys.add(ch);
+      }
+    }
+  }
+
+  function syncUrlState() {
+    const currentUrl = window.location.href;
+    if (currentUrl !== state.lastUrl) {
+      if (state.mode === MODE.HINTS) {
+        clearHints();
+      }
+      evaluateExclusionsForUrl(currentUrl);
+    }
+  }
+
+  window.addEventListener("popstate", syncUrlState);
+  window.addEventListener("hashchange", syncUrlState);
+
+  // --- Editable element detection (open Shadow DOM + composedPath) ---
 
   const NON_TEXT_INPUT_TYPES = new Set([
     "button",
@@ -155,8 +232,20 @@
     return false;
   }
 
-  function isInsertActive() {
-    return state.manualInsert || isEditableElement(getDeepActiveElement());
+  function isInsertActive(event = null) {
+    if (state.manualInsert) {
+      return true;
+    }
+    if (isEditableElement(getDeepActiveElement())) {
+      return true;
+    }
+    if (event && typeof event.composedPath === "function") {
+      const target = event.composedPath()[0];
+      if (target && target !== window && target !== document && isEditableElement(target)) {
+        return true;
+      }
+    }
+    return false;
   }
 
   // --- Shadow DOM UI Host (HUD, Help, Hints, Vomnibar, Find Bar) ---
@@ -192,9 +281,24 @@
 
     const heading = document.createElement("h2");
     heading.append(document.createTextNode("ladybird-vimium"));
+
+    const rightControls = document.createElement("div");
+    rightControls.className = "lv-help-actions";
+
+    const optionsBtn = document.createElement("button");
+    optionsBtn.type = "button";
+    optionsBtn.className = "lv-help-btn";
+    optionsBtn.textContent = "Options (g,)";
+    optionsBtn.addEventListener("click", () => {
+      setHelpVisible(false);
+      runBackgroundCommand({ type: "open-options" });
+    });
+
     const subtitle = document.createElement("span");
     subtitle.textContent = "Press ? or Esc to close";
-    heading.append(subtitle);
+
+    rightControls.append(optionsBtn, subtitle);
+    heading.append(rightControls);
 
     const grid = document.createElement("div");
     grid.className = "lv-help-grid";
@@ -373,7 +477,23 @@
         display: flex;
         justify-content: space-between;
         align-items: center;
+        gap: 12px;
       }
+      .lv-help-actions {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+      }
+      .lv-help-btn {
+        padding: 3px 9px;
+        border-radius: 5px;
+        border: 1px solid rgba(255, 255, 255, 0.18);
+        background: #27272f;
+        color: #fde68a;
+        font: 600 11px/1.4 system-ui, -apple-system, sans-serif;
+        cursor: pointer;
+      }
+      .lv-help-btn:hover { border-color: #eab308; }
       .lv-help-dialog h2 span {
         font-size: 11px;
         color: #a1a1aa;
@@ -435,9 +555,7 @@
         letter-spacing: 0.3px;
         text-transform: uppercase;
       }
-      .lv-vomnibar-hint {
-        color: #a1a1aa;
-      }
+      .lv-vomnibar-hint { color: #a1a1aa; }
       .lv-vomnibar-input {
         width: 100%;
         box-sizing: border-box;
@@ -449,10 +567,7 @@
         font: 15px/1.4 system-ui, -apple-system, sans-serif;
         border-bottom: 1px solid rgba(255, 255, 255, 0.1);
       }
-      .lv-vomnibar-list {
-        max-height: 52vh;
-        overflow-y: auto;
-      }
+      .lv-vomnibar-list { max-height: 52vh; overflow-y: auto; }
       .lv-vomnibar-item {
         display: flex;
         align-items: center;
@@ -462,9 +577,7 @@
         border-bottom: 1px solid rgba(255, 255, 255, 0.05);
       }
       .lv-vomnibar-item:last-child { border-bottom: 0; }
-      .lv-vomnibar-item.selected {
-        background: #27272f;
-      }
+      .lv-vomnibar-item.selected { background: #27272f; }
       .lv-vomnibar-tag {
         flex: 0 0 auto;
         padding: 1px 6px;
@@ -479,10 +592,7 @@
       .lv-vomnibar-tag.saved { color: #86efac; border-color: #166534; background: rgba(22, 101, 52, 0.25); }
       .lv-vomnibar-tag.tab { color: #93c5fd; border-color: #1e40af; background: rgba(30, 64, 175, 0.25); }
       .lv-vomnibar-tag.history { color: #d8b4fe; border-color: #6b21a8; background: rgba(107, 33, 168, 0.22); }
-      .lv-vomnibar-text {
-        min-width: 0;
-        flex: 1 1 auto;
-      }
+      .lv-vomnibar-text { min-width: 0; flex: 1 1 auto; }
       .lv-vomnibar-title {
         color: #f4f4f5;
         font-size: 13px;
@@ -497,11 +607,7 @@
         overflow: hidden;
         text-overflow: ellipsis;
       }
-      .lv-vomnibar-empty {
-        padding: 12px 14px;
-        color: #a1a1aa;
-        font-size: 12px;
-      }
+      .lv-vomnibar-empty { padding: 12px 14px; color: #a1a1aa; font-size: 12px; }
 
       .lv-findbar {
         position: fixed;
@@ -865,7 +971,6 @@
       if (state.vomnibarMode === "tabs" || state.vomnibarMode === "bookmarks") {
         state.vomnibarSelected = items.length > 0 ? 0 : -1;
       } else {
-        // In omni / edit-url, leave selection at -1 when typing so Enter uses the typed URL/search unless user arrows down.
         state.vomnibarSelected = !query.trim() && items.length > 0 ? 0 : -1;
       }
       renderVomnibarList();
@@ -1117,7 +1222,6 @@
       return;
     }
     if (selectFirst) {
-      // Start at the first match at or below the top of the current viewport.
       let startIdx = 0;
       for (let i = 0; i < state.findMatches.length; i += 1) {
         const el = state.findMatches[i].node.parentElement;
@@ -1135,7 +1239,6 @@
       renderHud("No active search (press /)", 1400);
       return;
     }
-    // Re-collect in case DOM updated since last search.
     const prevIdx = state.findIndex;
     state.findMatches = collectFindMatches(state.findQuery);
     if (state.findMatches.length === 0) {
@@ -1252,7 +1355,6 @@
       return;
     }
 
-    // Jumping to mark
     if (isGlobal) {
       const res = await sendBackground({ type: "mark-get", key: markKey });
       if (!res?.ok || !res.mark?.url) {
@@ -1611,6 +1713,11 @@
       clearHints();
     }
   });
+  window.addEventListener("blur", () => {
+    if (state.mode === MODE.HINTS) {
+      clearHints();
+    }
+  });
   window.addEventListener(
     "mousedown",
     () => {
@@ -1836,104 +1943,286 @@
     window.location.reload();
   }
 
-  // --- Keymap & sequence dispatch ---
+  // --- Named Actions & Customizable Keymap Compiler ---
 
-  const COMMANDS = {
-    // Scrolling
-    j: (count) => scrollByDelta(0, CONFIG.scrollStep * count),
-    k: (count) => scrollByDelta(0, -CONFIG.scrollStep * count),
-    h: (count) => scrollByDelta(-CONFIG.scrollStep * count, 0),
-    l: (count) => scrollByDelta(CONFIG.scrollStep * count, 0),
-    d: (count) => scrollByDelta(0, getHalfPageHeight() * count),
-    u: (count) => scrollByDelta(0, -getHalfPageHeight() * count),
-    gg: () => scrollToEdge("top"),
-    G: () => scrollToEdge("bottom"),
+  const ACTIONS = {
+    scrollDown: (count) => scrollByDelta(0, CONFIG.scrollStep * count),
+    scrollUp: (count) => scrollByDelta(0, -CONFIG.scrollStep * count),
+    scrollLeft: (count) => scrollByDelta(-CONFIG.scrollStep * count, 0),
+    scrollRight: (count) => scrollByDelta(CONFIG.scrollStep * count, 0),
+    scrollHalfPageDown: (count) => scrollByDelta(0, getHalfPageHeight() * count),
+    scrollHalfPageUp: (count) => scrollByDelta(0, -getHalfPageHeight() * count),
+    scrollToTop: () => scrollToEdge("top"),
+    scrollToBottom: () => scrollToEdge("bottom"),
 
-    // Link hints
-    f: () => startHints(HINT_ACTION.CURRENT_TAB),
-    F: () => startHints(HINT_ACTION.NEW_TAB),
-    yf: () => startHints(HINT_ACTION.YANK),
+    activateHints: () => startHints(HINT_ACTION.CURRENT_TAB),
+    activateHintsNewTab: () => startHints(HINT_ACTION.NEW_TAB),
+    yankLink: () => startHints(HINT_ACTION.YANK),
 
-    // Find in page
-    "/": () => openFindBar(),
-    n: (count) => stepFind(1, count),
-    N: (count) => stepFind(-1, count),
+    enterFindMode: () => openFindBar(),
+    findNext: (count) => stepFind(1, count),
+    findPrevious: (count) => stepFind(-1, count),
 
-    // Vomnibar, bookmarks, active URL edit, tab switcher
-    o: () => openVomnibar("omni", false, ""),
-    O: () => openVomnibar("omni", true, ""),
-    ge: () => openVomnibar("edit-url", false, window.location.href),
-    gE: () => openVomnibar("edit-url", true, window.location.href),
-    b: () => openVomnibar("bookmarks", false, ""),
-    B: () => openVomnibar("bookmarks", true, ""),
-    gb: () => openVomnibar("add-bookmark", false, document.title || window.location.href),
-    T: () => openVomnibar("tabs", false, ""),
+    openVomnibar: () => openVomnibar("omni", false, ""),
+    openVomnibarNewTab: () => openVomnibar("omni", true, ""),
+    editUrl: () => openVomnibar("edit-url", false, window.location.href),
+    editUrlNewTab: () => openVomnibar("edit-url", true, window.location.href),
+    openBookmarks: () => openVomnibar("bookmarks", false, ""),
+    openBookmarksNewTab: () => openVomnibar("bookmarks", true, ""),
+    saveBookmark: () => openVomnibar("add-bookmark", false, document.title || window.location.href),
+    switchTabs: () => openVomnibar("tabs", false, ""),
 
-    // Local & global marks
-    m: () => {
+    setMark: () => {
       state.mode = MODE.MARK_SET;
       renderHud();
     },
-    "`": () => {
+    jumpMark: () => {
       state.mode = MODE.MARK_JUMP;
       renderHud();
     },
 
-    // History & page actions
-    H: (count) => window.history.go(-count),
-    L: (count) => window.history.go(count),
-    r: () => reloadPage(false),
-    R: () => reloadPage(true),
-    yy: async () => {
+    goBack: (count) => window.history.go(-count),
+    goForward: (count) => window.history.go(count),
+    reload: () => reloadPage(false),
+    hardReload: () => reloadPage(true),
+    copyCurrentUrl: async () => {
       const url = window.location.href;
       const ok = await copyToClipboard(url);
       renderHud(ok ? `Yanked ${url}` : "Failed to copy URL", 1800);
     },
-    p: () => openClipboard(false),
-    P: () => openClipboard(true),
-    gu: (count) => goUpUrl(count),
-    gU: () => goToRootUrl(),
-    gi: (count) => focusInput(count),
+    openClipboard: () => openClipboard(false),
+    openClipboardNewTab: () => openClipboard(true),
+    goUp: (count) => goUpUrl(count),
+    goToRoot: () => goToRootUrl(),
+    focusInput: (count) => focusInput(count),
 
-    // Tab & session control
-    J: (count) => runBackgroundCommand({ type: "switch-tab-relative", delta: -count }),
-    gT: (count) => runBackgroundCommand({ type: "switch-tab-relative", delta: -count }),
-    K: (count) => runBackgroundCommand({ type: "switch-tab-relative", delta: count }),
-    gt: (count, hasCount) =>
+    previousTab: (count) => runBackgroundCommand({ type: "switch-tab-relative", delta: -count }),
+    nextTab: (count) => runBackgroundCommand({ type: "switch-tab-relative", delta: count }),
+    goToTabOrNext: (count, hasCount) =>
       hasCount
         ? runBackgroundCommand({ type: "switch-tab-index", index: count - 1 })
         : runBackgroundCommand({ type: "switch-tab-relative", delta: 1 }),
-    g0: () => runBackgroundCommand({ type: "switch-tab-index", position: "first" }),
-    g$: () => runBackgroundCommand({ type: "switch-tab-index", position: "last" }),
-    "^": () => runBackgroundCommand({ type: "visit-previous-tab" }),
-    t: () => runBackgroundCommand({ type: "open-tab", active: true }),
-    x: (count) => runBackgroundCommand({ type: "close-tab", count }),
-    X: (count) => runBackgroundCommand({ type: "restore-tab", count }),
-    yt: (count) => runBackgroundCommand({ type: "duplicate-tab", count }),
-    "<<": (count) => runBackgroundCommand({ type: "move-tab", delta: -count }),
-    ">>": (count) => runBackgroundCommand({ type: "move-tab", delta: count }),
+    firstTab: () => runBackgroundCommand({ type: "switch-tab-index", position: "first" }),
+    lastTab: () => runBackgroundCommand({ type: "switch-tab-index", position: "last" }),
+    visitPreviousTab: () => runBackgroundCommand({ type: "visit-previous-tab" }),
+    newTab: () => runBackgroundCommand({ type: "open-tab", active: true }),
+    closeTab: (count) => runBackgroundCommand({ type: "close-tab", count }),
+    restoreTab: (count) => runBackgroundCommand({ type: "restore-tab", count }),
+    duplicateTab: (count) => runBackgroundCommand({ type: "duplicate-tab", count }),
+    moveTabLeft: (count) => runBackgroundCommand({ type: "move-tab", delta: -count }),
+    moveTabRight: (count) => runBackgroundCommand({ type: "move-tab", delta: count }),
+    togglePin: () => runBackgroundCommand({ type: "toggle-pin" }),
+    toggleMute: () => runBackgroundCommand({ type: "toggle-mute" }),
 
-    // Modes & help
-    i: () => {
+    enterInsertMode: () => {
       state.manualInsert = true;
       state.mode = MODE.INSERT;
       renderHud();
     },
-    "?": () => setHelpVisible(!state.helpVisible),
-    "g?": () => setHelpVisible(!state.helpVisible),
+    toggleHelp: () => setHelpVisible(!state.helpVisible),
+    openOptions: () => runBackgroundCommand({ type: "open-options" }),
   };
 
-  const ALT_COMMANDS = {
-    p: () => runBackgroundCommand({ type: "toggle-pin" }),
-    m: () => runBackgroundCommand({ type: "toggle-mute" }),
+  const DEFAULT_KEY_BINDINGS = {
+    j: "scrollDown",
+    k: "scrollUp",
+    h: "scrollLeft",
+    l: "scrollRight",
+    d: "scrollHalfPageDown",
+    u: "scrollHalfPageUp",
+    gg: "scrollToTop",
+    G: "scrollToBottom",
+    f: "activateHints",
+    F: "activateHintsNewTab",
+    yf: "yankLink",
+    "/": "enterFindMode",
+    n: "findNext",
+    N: "findPrevious",
+    o: "openVomnibar",
+    O: "openVomnibarNewTab",
+    ge: "editUrl",
+    gE: "editUrlNewTab",
+    b: "openBookmarks",
+    B: "openBookmarksNewTab",
+    gb: "saveBookmark",
+    T: "switchTabs",
+    m: "setMark",
+    "`": "jumpMark",
+    H: "goBack",
+    L: "goForward",
+    r: "reload",
+    R: "hardReload",
+    yy: "copyCurrentUrl",
+    p: "openClipboard",
+    P: "openClipboardNewTab",
+    gu: "goUp",
+    gU: "goToRoot",
+    gi: "focusInput",
+    J: "previousTab",
+    gT: "previousTab",
+    K: "nextTab",
+    gt: "goToTabOrNext",
+    g0: "firstTab",
+    g$: "lastTab",
+    "^": "visitPreviousTab",
+    t: "newTab",
+    x: "closeTab",
+    X: "restoreTab",
+    yt: "duplicateTab",
+    "<<": "moveTabLeft",
+    ">>": "moveTabRight",
+    i: "enterInsertMode",
+    "?": "toggleHelp",
+    "g?": "toggleHelp",
+    "g,": "openOptions",
   };
 
-  const PREFIXES = new Set();
-  for (const seq of Object.keys(COMMANDS)) {
-    for (let i = 1; i < seq.length; i += 1) {
-      PREFIXES.add(seq.slice(0, i));
+  const DEFAULT_ALT_BINDINGS = {
+    p: "togglePin",
+    m: "toggleMute",
+  };
+
+  let activeCommands = {};
+  let activeAltCommands = {};
+  let activePrefixes = new Set();
+
+  function parseAltKeyToken(token) {
+    const match = /^<a-([^>\s])>$/i.exec(token);
+    return match ? match[1].toLowerCase() : null;
+  }
+
+  function compileKeymaps() {
+    const keyMap = { ...DEFAULT_KEY_BINDINGS };
+    const altMap = { ...DEFAULT_ALT_BINDINGS };
+
+    const lines = String(CONFIG.customKeyMappings || "").split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith("#") || line.startsWith('"')) {
+        continue;
+      }
+      const parts = line.split(/\s+/);
+      const verb = parts[0];
+
+      if (verb === "unmapAll") {
+        for (const k of Object.keys(keyMap)) {
+          delete keyMap[k];
+        }
+        for (const k of Object.keys(altMap)) {
+          delete altMap[k];
+        }
+        continue;
+      }
+
+      if (verb === "unmap" && parts.length >= 2) {
+        const keyToken = parts[1];
+        const altChar = parseAltKeyToken(keyToken);
+        if (altChar) {
+          delete altMap[altChar];
+        } else {
+          delete keyMap[keyToken];
+        }
+        continue;
+      }
+
+      if (verb === "map" && parts.length >= 3) {
+        const sourceToken = parts[1];
+        const targetToken = parts[2];
+        let actionName = null;
+        if (Object.prototype.hasOwnProperty.call(ACTIONS, targetToken)) {
+          actionName = targetToken;
+        } else {
+          const targetAlt = parseAltKeyToken(targetToken);
+          if (targetAlt && Object.prototype.hasOwnProperty.call(DEFAULT_ALT_BINDINGS, targetAlt)) {
+            actionName = DEFAULT_ALT_BINDINGS[targetAlt];
+          } else if (Object.prototype.hasOwnProperty.call(DEFAULT_KEY_BINDINGS, targetToken)) {
+            actionName = DEFAULT_KEY_BINDINGS[targetToken];
+          }
+        }
+        if (!actionName) {
+          continue;
+        }
+        const sourceAlt = parseAltKeyToken(sourceToken);
+        if (sourceAlt) {
+          altMap[sourceAlt] = actionName;
+        } else {
+          keyMap[sourceToken] = actionName;
+        }
+      }
+    }
+
+    activeCommands = {};
+    for (const [seq, actionName] of Object.entries(keyMap)) {
+      if (ACTIONS[actionName]) {
+        activeCommands[seq] = ACTIONS[actionName];
+      }
+    }
+
+    activeAltCommands = {};
+    for (const [ch, actionName] of Object.entries(altMap)) {
+      if (ACTIONS[actionName]) {
+        activeAltCommands[ch] = ACTIONS[actionName];
+      }
+    }
+
+    activePrefixes = new Set();
+    for (const seq of Object.keys(activeCommands)) {
+      for (let i = 1; i < seq.length; i += 1) {
+        activePrefixes.add(seq.slice(0, i));
+      }
     }
   }
+
+  function applySettings(settings) {
+    if (!settings || typeof settings !== "object") {
+      return;
+    }
+    if (typeof settings.scrollStep === "number") {
+      CONFIG.scrollStep = settings.scrollStep;
+    }
+    if (typeof settings.smoothScroll === "boolean") {
+      CONFIG.smoothScroll = settings.smoothScroll;
+    }
+    if (typeof settings.hintChars === "string" && settings.hintChars.length >= 2) {
+      CONFIG.hintChars = settings.hintChars;
+    }
+    if (typeof settings.searchUrl === "string" && settings.searchUrl.trim()) {
+      CONFIG.searchUrl = settings.searchUrl.trim();
+    }
+    if (typeof settings.customKeyMappings === "string") {
+      CONFIG.customKeyMappings = settings.customKeyMappings;
+    }
+    if (Array.isArray(settings.exclusionRules)) {
+      CONFIG.exclusionRules = settings.exclusionRules;
+    }
+    compileKeymaps();
+    rebuildExclusionRules();
+  }
+
+  compileKeymaps();
+  rebuildExclusionRules();
+
+  async function loadInitialSettings(attempt = 0) {
+    const res = await sendBackground({ type: "get-settings" });
+    if (res?.ok && res.settings) {
+      applySettings(res.settings);
+      return;
+    }
+    if (attempt < 3) {
+      setTimeout(() => loadInitialSettings(attempt + 1), 250 * (attempt + 1));
+    }
+  }
+  loadInitialSettings();
+
+  if (ext?.runtime?.onMessage) {
+    ext.runtime.onMessage.addListener((message) => {
+      if (message && message.type === "settings-updated" && message.settings) {
+        applySettings(message.settings);
+      }
+    });
+  }
+
+  // --- Key sequence engine ---
 
   function resetSequence() {
     state.keyBuffer = "";
@@ -2019,7 +2308,11 @@
       return;
     }
 
-    // Let our own Vomnibar / Find inputs handle their own key events.
+    syncUrlState();
+    if (state.siteDisabled) {
+      return;
+    }
+
     if (state.mode === MODE.VOMNIBAR || state.mode === MODE.FIND) {
       if (event.key === "Escape") {
         handleEscape(event);
@@ -2050,22 +2343,20 @@
       return;
     }
 
-    if (isInsertActive()) {
+    if (isInsertActive(event)) {
       return;
     }
 
-    // Specific Alt+key tab commands (Alt+p pin, Alt+m mute) without hijacking browser Alt shortcuts.
     if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
       const altKey = event.key?.toLowerCase();
-      if (altKey && Object.prototype.hasOwnProperty.call(ALT_COMMANDS, altKey)) {
+      if (altKey && Object.prototype.hasOwnProperty.call(activeAltCommands, altKey)) {
         resetSequence();
         consumeEvent(event);
-        ALT_COMMANDS[altKey]();
+        activeAltCommands[altKey]();
       }
       return;
     }
 
-    // Never hijack browser/OS modifier shortcuts (Ctrl, Alt, Meta).
     if (event.ctrlKey || event.altKey || event.metaKey) {
       return;
     }
@@ -2075,7 +2366,10 @@
       return;
     }
 
-    // Accumulate numeric count prefix before any command characters.
+    if (state.keyBuffer === "" && state.passKeys.has(key)) {
+      return;
+    }
+
     if (state.keyBuffer === "" && /^[0-9]$/.test(key)) {
       if (key !== "0" || state.countBuffer !== "") {
         state.countBuffer += key;
@@ -2088,17 +2382,17 @@
 
     const nextSeq = state.keyBuffer + key;
 
-    if (Object.prototype.hasOwnProperty.call(COMMANDS, nextSeq)) {
+    if (Object.prototype.hasOwnProperty.call(activeCommands, nextSeq)) {
       const hasCount = state.countBuffer !== "";
       const count = hasCount ? Math.max(1, parseInt(state.countBuffer, 10)) : 1;
-      const command = COMMANDS[nextSeq];
+      const command = activeCommands[nextSeq];
       resetSequence();
       consumeEvent(event);
       command(count, hasCount);
       return;
     }
 
-    if (PREFIXES.has(nextSeq)) {
+    if (activePrefixes.has(nextSeq)) {
       state.keyBuffer = nextSeq;
       scheduleSequenceReset();
       renderHud();
