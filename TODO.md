@@ -35,8 +35,8 @@ A lightweight, Vimium-style WebExtension built for Ladybird (standard WebExtensi
   - `yf` — yank link URL to clipboard
 
 ## Milestone 3 — Tab & Session Control (`background.js`)
-- [ ] Message bridge (`browser.runtime.sendMessage` / `onMessage`) between `content.js` and `background.js`
-- [ ] Tab commands via `tabs` & `sessions` APIs:
+- [x] Message bridge (`browser.runtime.sendMessage` / `onMessage`) between `content.js` and `background.js`
+- [x] Tab commands via `tabs` & `sessions` APIs:
   - `J` / `gT` — previous tab (wrapping)
   - `K` / `gt` — next tab (wrapping)
   - `g0` / `g$` — first / last tab

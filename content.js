@@ -13,6 +13,7 @@
     smoothScroll: false,
     sequenceTimeoutMs: 1000,
     hintChars: "sadfjklewcmpgh",
+    searchUrl: "https://duckduckgo.com/?q=",
   };
 
   const MODE = {
@@ -32,14 +33,22 @@
     ["h / l", "Scroll left / right"],
     ["d / u", "Scroll half-page down / up"],
     ["gg / G", "Scroll to top / bottom"],
-    ["f", "Open link / click element in current tab"],
-    ["F", "Open link in new background tab"],
-    ["yf", "Copy link URL"],
+    ["f / F", "Link hints (current tab / new background tab)"],
+    ["yf", "Copy link URL via hints"],
     ["H / L", "History back / forward"],
     ["r / R", "Reload / hard reload"],
     ["yy", "Copy current URL"],
+    ["p / P", "Open clipboard URL (current / new tab)"],
     ["gu / gU", "Go up one path level / go to site root"],
     ["gi", "Focus first text input"],
+    ["J / gT", "Previous tab"],
+    ["K / gt", "Next tab (or Ngt for Nth tab)"],
+    ["g0 / g$", "First / last tab"],
+    ["^", "Switch to previously active tab"],
+    ["t / yt", "New tab / duplicate tab"],
+    ["x / X", "Close tab (skips pinned) / restore closed tab"],
+    ["<< / >>", "Move tab left / right"],
+    ["Alt+p / Alt+m", "Pin / mute current tab"],
     ["i / Esc", "Enter Insert mode / exit mode or blur input"],
     ["? / g?", "Toggle this help"],
   ];
@@ -55,6 +64,28 @@
     hintInput: "",
     hints: [],
   };
+
+  // --- Background messaging helper ---
+
+  async function sendBackground(message) {
+    if (!ext?.runtime?.sendMessage) {
+      return { ok: false, message: "Extension runtime unavailable" };
+    }
+    try {
+      const res = await ext.runtime.sendMessage(message);
+      return res || { ok: false };
+    } catch (error) {
+      return { ok: false, message: error?.message || String(error) };
+    }
+  }
+
+  async function runBackgroundCommand(message) {
+    const res = await sendBackground(message);
+    if (res?.message) {
+      renderHud(res.message, 1500);
+    }
+    return res;
+  }
 
   // --- Editable element detection (including open Shadow DOM) ---
 
@@ -252,8 +283,8 @@
         border: 1px solid rgba(255, 255, 255, 0.16);
         border-radius: 10px;
         padding: 18px 22px;
-        width: min(560px, 90vw);
-        max-height: 80vh;
+        width: min(600px, 90vw);
+        max-height: 82vh;
         overflow: auto;
         font: 13px/1.5 system-ui, -apple-system, sans-serif;
         box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
@@ -275,7 +306,7 @@
       .lv-help-grid {
         display: grid;
         grid-template-columns: auto 1fr;
-        gap: 6px 16px;
+        gap: 5px 16px;
         align-items: baseline;
       }
       .lv-help-grid kbd {
@@ -473,7 +504,6 @@
         continue;
       }
 
-      // Avoid duplicate hints when an element is directly inside an already-captured link/button at the same spot.
       const parentClickable = el.parentElement?.closest?.("a[href], button");
       if (parentClickable && parentClickable !== el && seen.has(parentClickable)) {
         const pr = parentClickable.getBoundingClientRect();
@@ -485,7 +515,6 @@
       targets.push({ element: el, rect });
     }
 
-    // Sort top-to-bottom, left-to-right so hint labels read naturally down the page.
     targets.sort((a, b) => {
       if (Math.abs(a.rect.top - b.rect.top) > 6) {
         return a.rect.top - b.rect.top;
@@ -496,7 +525,6 @@
     return targets;
   }
 
-  // Generate prefix-free hint strings (Vimium's minimal-length tree expansion algorithm).
   function generateHintLabels(count, chars) {
     if (count <= 0) {
       return [];
@@ -506,7 +534,7 @@
       return [];
     }
 
-    let labels = [""];
+    const labels = [""];
     let offset = 0;
 
     while (labels.length - offset < count || labels.length === 1) {
@@ -583,28 +611,17 @@
 
     if (action === HINT_ACTION.NEW_TAB) {
       const href = getLinkHref(targetEl);
-      if (href && ext?.runtime?.sendMessage) {
-        try {
-          const res = await ext.runtime.sendMessage({
-            type: "open-tab",
-            url: href,
-            active: false,
-          });
-          if (res?.ok) {
-            renderHud(`Opened in background tab`, 1200);
-            return;
-          }
-        } catch {
-          // Fall through to window.open fallback
-        }
-      }
       if (href) {
+        const res = await sendBackground({ type: "open-tab", url: href, active: false });
+        if (res?.ok) {
+          renderHud("Opened in background tab", 1200);
+          return;
+        }
         window.open(href, "_blank", "noopener");
         return;
       }
     }
 
-    // Default: CURRENT_TAB
     if (isEditableElement(targetEl)) {
       targetEl.focus();
       if (typeof targetEl.setSelectionRange === "function" && typeof targetEl.value === "string") {
@@ -715,7 +732,6 @@
     updateHintBadges();
   }
 
-  // Dismiss hints if the page scrolls or resizes so badges don't detach from links.
   window.addEventListener(
     "scroll",
     () => {
@@ -804,7 +820,7 @@
     return Math.max(100, Math.floor(height * 0.5));
   }
 
-  // --- Page actions ---
+  // --- Clipboard, URL & Page actions ---
 
   async function copyToClipboard(text) {
     if (navigator.clipboard?.writeText) {
@@ -831,6 +847,52 @@
     }
     ta.remove();
     return ok;
+  }
+
+  async function readFromClipboard() {
+    if (navigator.clipboard?.readText) {
+      try {
+        return await navigator.clipboard.readText();
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function normalizeNavigationInput(raw) {
+    const text = raw.trim();
+    if (!text) {
+      return null;
+    }
+    if (/^(https?|file|about|ftp):/i.test(text)) {
+      return text;
+    }
+    if (!/\s/.test(text) && (/^localhost(:\d+)?(\/|$)/i.test(text) || /^[^\s/]+\.[a-z]{2,}(:\d+)?(\/|$)/i.test(text))) {
+      return `https://${text}`;
+    }
+    return `${CONFIG.searchUrl}${encodeURIComponent(text)}`;
+  }
+
+  async function openClipboard(newTab) {
+    const text = await readFromClipboard();
+    if (text === null) {
+      renderHud("Clipboard read unavailable on this page", 1800);
+      return;
+    }
+    const url = normalizeNavigationInput(text);
+    if (!url) {
+      renderHud("Clipboard is empty", 1400);
+      return;
+    }
+    if (newTab) {
+      await runBackgroundCommand({ type: "open-tab", url, active: true });
+    } else {
+      const res = await sendBackground({ type: "navigate-current", url });
+      if (!res?.ok) {
+        window.location.assign(url);
+      }
+    }
   }
 
   function goUpUrl(steps) {
@@ -894,10 +956,12 @@
   }
 
   function reloadPage(bypassCache) {
-    if (bypassCache && ext?.runtime?.sendMessage) {
-      ext.runtime
-        .sendMessage({ type: "reload", bypassCache: true })
-        .catch(() => window.location.reload());
+    if (bypassCache) {
+      sendBackground({ type: "reload", bypassCache: true }).then((res) => {
+        if (!res?.ok) {
+          window.location.reload();
+        }
+      });
       return;
     }
     window.location.reload();
@@ -906,6 +970,7 @@
   // --- Keymap & sequence dispatch ---
 
   const COMMANDS = {
+    // Scrolling
     j: (count) => scrollByDelta(0, CONFIG.scrollStep * count),
     k: (count) => scrollByDelta(0, -CONFIG.scrollStep * count),
     h: (count) => scrollByDelta(-CONFIG.scrollStep * count, 0),
@@ -914,9 +979,13 @@
     u: (count) => scrollByDelta(0, -getHalfPageHeight() * count),
     gg: () => scrollToEdge("top"),
     G: () => scrollToEdge("bottom"),
+
+    // Link hints
     f: () => startHints(HINT_ACTION.CURRENT_TAB),
     F: () => startHints(HINT_ACTION.NEW_TAB),
     yf: () => startHints(HINT_ACTION.YANK),
+
+    // History & page actions
     H: (count) => window.history.go(-count),
     L: (count) => window.history.go(count),
     r: () => reloadPage(false),
@@ -926,9 +995,31 @@
       const ok = await copyToClipboard(url);
       renderHud(ok ? `Yanked ${url}` : "Failed to copy URL", 1800);
     },
+    p: () => openClipboard(false),
+    P: () => openClipboard(true),
     gu: (count) => goUpUrl(count),
     gU: () => goToRootUrl(),
     gi: (count) => focusInput(count),
+
+    // Tab & session control
+    J: (count) => runBackgroundCommand({ type: "switch-tab-relative", delta: -count }),
+    gT: (count) => runBackgroundCommand({ type: "switch-tab-relative", delta: -count }),
+    K: (count) => runBackgroundCommand({ type: "switch-tab-relative", delta: count }),
+    gt: (count, hasCount) =>
+      hasCount
+        ? runBackgroundCommand({ type: "switch-tab-index", index: count - 1 })
+        : runBackgroundCommand({ type: "switch-tab-relative", delta: 1 }),
+    g0: () => runBackgroundCommand({ type: "switch-tab-index", position: "first" }),
+    g$: () => runBackgroundCommand({ type: "switch-tab-index", position: "last" }),
+    "^": () => runBackgroundCommand({ type: "visit-previous-tab" }),
+    t: () => runBackgroundCommand({ type: "open-tab", active: true }),
+    x: (count) => runBackgroundCommand({ type: "close-tab", count }),
+    X: (count) => runBackgroundCommand({ type: "restore-tab", count }),
+    yt: (count) => runBackgroundCommand({ type: "duplicate-tab", count }),
+    "<<": (count) => runBackgroundCommand({ type: "move-tab", delta: -count }),
+    ">>": (count) => runBackgroundCommand({ type: "move-tab", delta: count }),
+
+    // Modes & help
     i: () => {
       state.manualInsert = true;
       state.mode = MODE.INSERT;
@@ -936,6 +1027,11 @@
     },
     "?": () => setHelpVisible(!state.helpVisible),
     "g?": () => setHelpVisible(!state.helpVisible),
+  };
+
+  const ALT_COMMANDS = {
+    p: () => runBackgroundCommand({ type: "toggle-pin" }),
+    m: () => runBackgroundCommand({ type: "toggle-mute" }),
   };
 
   const PREFIXES = new Set();
@@ -1032,6 +1128,17 @@
       return;
     }
 
+    // Specific Alt+key tab commands (Alt+p pin, Alt+m mute) without hijacking browser Alt shortcuts.
+    if (event.altKey && !event.ctrlKey && !event.metaKey && !event.shiftKey) {
+      const altKey = event.key?.toLowerCase();
+      if (altKey && Object.prototype.hasOwnProperty.call(ALT_COMMANDS, altKey)) {
+        resetSequence();
+        consumeEvent(event);
+        ALT_COMMANDS[altKey]();
+      }
+      return;
+    }
+
     // Never hijack browser/OS modifier shortcuts (Ctrl, Alt, Meta).
     if (event.ctrlKey || event.altKey || event.metaKey) {
       return;
@@ -1056,11 +1163,12 @@
     const nextSeq = state.keyBuffer + key;
 
     if (Object.prototype.hasOwnProperty.call(COMMANDS, nextSeq)) {
-      const count = state.countBuffer ? Math.max(1, parseInt(state.countBuffer, 10)) : 1;
+      const hasCount = state.countBuffer !== "";
+      const count = hasCount ? Math.max(1, parseInt(state.countBuffer, 10)) : 1;
       const command = COMMANDS[nextSeq];
       resetSequence();
       consumeEvent(event);
-      command(count);
+      command(count, hasCount);
       return;
     }
 
