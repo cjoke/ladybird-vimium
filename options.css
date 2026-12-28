@@ -328,19 +328,40 @@ textarea {
   font-size: 12px;
 }
 
-.btn.coffee {
+.footer-links {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.btn.coffee,
+.btn.paypal {
   display: inline-block;
   text-decoration: none;
   background: #27272f;
-  border-color: rgba(234, 179, 8, 0.45);
-  color: #fde68a;
   padding: 6px 12px;
   font-size: 12px;
+}
+
+.btn.coffee {
+  border-color: rgba(234, 179, 8, 0.45);
+  color: #fde68a;
 }
 
 .btn.coffee:hover {
   background: rgba(234, 179, 8, 0.14);
   border-color: var(--accent);
+}
+
+.btn.paypal {
+  border-color: rgba(59, 130, 246, 0.45);
+  color: #93c5fd;
+}
+
+.btn.paypal:hover {
+  background: rgba(59, 130, 246, 0.14);
+  border-color: #60a5fa;
 }
 
 @media (max-width: 680px) {
