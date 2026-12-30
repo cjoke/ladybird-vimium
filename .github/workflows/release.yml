@@ -1,0 +1,91 @@
+name: Sign & Release Extension
+
+# Requires repository secrets from https://addons.mozilla.org/developers/addon/api/key/
+#   - AMO_JWT_ISSUER
+#   - AMO_JWT_SECRET
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sign-and-release:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Read and validate version
+        id: meta
+        run: |
+          VERSION="$(python3 -c 'import json; print(json.load(open("manifest.json"))["version"])')"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF#refs/tags/}"
+            if [[ "${TAG}" != "v${VERSION}" ]]; then
+              echo "::error::Tag ${TAG} does not match manifest.json version ${VERSION}"
+              exit 1
+            fi
+          fi
+
+      - name: Stage extension files
+        run: |
+          mkdir -p build
+          cp manifest.json background.js content.js options.html options.css options.js LICENSE build/
+
+      - name: Lint extension
+        run: npx --yes web-ext lint --source-dir=build
+
+      - name: Sign unlisted XPI via AMO
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+        run: |
+          if [[ -z "${AMO_JWT_ISSUER}" || -z "${AMO_JWT_SECRET}" ]]; then
+            echo "::error::Missing AMO_JWT_ISSUER or AMO_JWT_SECRET repository secrets"
+            exit 1
+          fi
+          npx --yes web-ext sign \
+            --source-dir=build \
+            --artifacts-dir=web-ext-artifacts \
+            --channel=unlisted \
+            --api-key="${AMO_JWT_ISSUER}" \
+            --api-secret="${AMO_JWT_SECRET}"
+
+          SIGNED_XPI="$(ls web-ext-artifacts/*.xpi | head -n 1)"
+          OUT_XPI="dist/ladybird-vimium-${{ steps.meta.outputs.version }}.xpi"
+          mkdir -p dist
+          cp "${SIGNED_XPI}" "${OUT_XPI}"
+          echo "Signed artifact: ${OUT_XPI}"
+
+      - name: Upload signed XPI workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ladybird-vimium-${{ steps.meta.outputs.version }}
+          path: dist/ladybird-vimium-${{ steps.meta.outputs.version }}.xpi
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          OUT_XPI="dist/ladybird-vimium-${{ steps.meta.outputs.version }}.xpi"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${OUT_XPI}" --clobber
+          else
+            gh release create "${TAG}" "${OUT_XPI}" \
+              --title "${TAG}" \
+              --generate-notes
+          fi

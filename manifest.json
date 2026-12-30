@@ -5,7 +5,11 @@
   "description": "Vimium-style keyboard navigation for Ladybird.",
   "browser_specific_settings": {
     "gecko": {
-      "id": "ladybird-vimium@local"
+      "id": "ladybird-vimium@cjoke.github.io",
+      "strict_min_version": "142.0",
+      "data_collection_permissions": {
+        "required": ["none"]
+      }
     }
   },
   "permissions": [

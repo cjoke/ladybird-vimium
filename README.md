@@ -4,14 +4,18 @@ A lightweight, Vimium-style WebExtension built for the [Ladybird](https://ladybi
 
 ## Installation
 
-### Option 1: Load unpacked (for development)
+### Option 1: Install signed `.xpi` from GitHub Releases (recommended)
+1. Download the latest `ladybird-vimium-<version>.xpi` from the [GitHub Releases](https://github.com/cjoke/ladybird-vimium/releases) page.
+2. In Ladybird, open `about:extensions`, click **Install or update from file…**, and select the downloaded `.xpi`.
+
+### Option 2: Load unpacked (for development)
 Close any running Ladybird window, then launch with `--load-extension`:
 
 ```bash
 ladybird --load-extension ~/dev/ladybird-vimium
 ```
 
-### Option 2: Package and install via `about:extensions`
+### Option 3: Package and install unsigned locally
 1. Build a `.zip` package:
    ```bash
    ./pack.sh
