@@ -19,12 +19,12 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v7
         with:
-          node-version: '22'
+          node-version: '24'
 
       - name: Read and validate version
         id: meta
@@ -52,6 +52,8 @@ jobs:
           AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
           AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
         run: |
+          AMO_JWT_ISSUER="$(printf '%s' "${AMO_JWT_ISSUER}" | tr -d '[:space:]')"
+          AMO_JWT_SECRET="$(printf '%s' "${AMO_JWT_SECRET}" | tr -d '[:space:]')"
           if [[ -z "${AMO_JWT_ISSUER}" || -z "${AMO_JWT_SECRET}" ]]; then
             echo "::error::Missing AMO_JWT_ISSUER or AMO_JWT_SECRET repository secrets"
             exit 1
@@ -70,7 +72,7 @@ jobs:
           echo "Signed artifact: ${OUT_XPI}"
 
       - name: Upload signed XPI workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: ladybird-vimium-${{ steps.meta.outputs.version }}
           path: dist/ladybird-vimium-${{ steps.meta.outputs.version }}.xpi
