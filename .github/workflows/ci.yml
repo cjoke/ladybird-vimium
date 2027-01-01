@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-package:
+    name: Lint, syntax & package
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+
+      - name: Validate manifest.json
+        run: |
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+
+          m = json.loads(Path("manifest.json").read_text(encoding="utf-8"))
+          assert m.get("manifest_version") == 3, "manifest_version must be 3"
+          assert m.get("version"), "manifest.json must define version"
+
+          referenced = []
+          referenced.extend(m.get("background", {}).get("scripts", []))
+          if page := m.get("options_ui", {}).get("page"):
+              referenced.append(page)
+          for cs in m.get("content_scripts", []):
+              referenced.extend(cs.get("js", []))
+              referenced.extend(cs.get("css", []))
+
+          missing = [p for p in referenced if not Path(p).is_file()]
+          assert not missing, f"Missing files referenced by manifest.json: {missing}"
+          print(f"manifest.json OK (v{m['version']}, {len(referenced)} referenced files verified)")
+          PY
+
+      - name: Check JavaScript syntax
+        run: |
+          node --check background.js
+          node --check content.js
+          node --check options.js
+
+      - name: Stage extension files
+        run: |
+          mkdir -p build
+          cp manifest.json background.js content.js options.html options.css options.js LICENSE build/
+
+      - name: Lint extension with web-ext
+        run: npx --yes web-ext lint --source-dir=build
+
+      - name: Verify packaging script
+        run: |
+          bash -n pack.sh
+          ./pack.sh
+          test -s dist/ladybird-vimium-*.zip
